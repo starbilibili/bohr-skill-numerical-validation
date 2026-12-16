@@ -1,0 +1,7 @@
+{
+ "extensions":[".py"],"default_timeout":45,"max_timeout":180,
+ "env":{"HTTP_PROXY":"http://127.0.0.1:0","HTTPS_PROXY":"http://127.0.0.1:0","NO_PROXY":"","HF_HUB_OFFLINE":"1","PYTHONDONTWRITEBYTECODE":"1","OPENBLAS_NUM_THREADS":"1","OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1","PATH":"/usr/bin:/bin","LANG":"C.UTF-8"},
+ "deny_modules":["urllib.request","requests","httpx","http.client","aiohttp","socket","ftplib","subprocess","ctypes","multiprocessing","pickle","shutil","importlib","pty","webbrowser","runpy","resource","ssl"],
+ "deny_calls":["exec","eval","compile","__import__","os.system","os.popen","os.fork*","os.spawn*","os.posix_spawn*","os.exec*","os.remove","os.unlink","os.rmdir","os.link","os.symlink","os.rename","os.replace","os.chdir","os.kill*","os.chmod","os.chown","os.startfile","shutil.rmtree","subprocess.*","ctypes.*","socket.*","urllib.request.*"],
+ "probe":["numpy","scipy","pandas","scikit-learn","torch","sympy","jax","matplotlib"]
+}

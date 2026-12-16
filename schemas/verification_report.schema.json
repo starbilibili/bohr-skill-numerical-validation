@@ -1,0 +1,198 @@
+{
+  "type": "object",
+  "properties": {
+    "comparisons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "method_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "metric_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "measured_value": {}
+        },
+        "required": [
+          "method_id",
+          "metric_id",
+          "measured_value"
+        ]
+      }
+    },
+    "reproducibility_verdict": {
+      "type": "object",
+      "properties": {
+        "overall_verdict": {
+          "enum": [
+            "reproducible",
+            "partially_reproducible",
+            "not_reproducible",
+            "indeterminate"
+          ]
+        },
+        "method_verdicts": {
+          "type": "object"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "overall_verdict",
+        "method_verdicts",
+        "summary"
+      ]
+    },
+    "attributions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "attr_id": {
+            "type": "string",
+            "pattern": "^ATTR[0-9]+$"
+          },
+          "primary_category": {
+            "enum": [
+              "environment_mismatch",
+              "parameter_mismatch",
+              "data_missing_or_version",
+              "implementation_detail_diff",
+              "insufficient_paper_spec",
+              "numerical_stochastic_fluctuation"
+            ]
+          },
+          "evidence_refs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "explanation": {
+            "type": "string",
+            "minLength": 1
+          },
+          "covers": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "required": [
+          "attr_id",
+          "primary_category",
+          "evidence_refs",
+          "explanation",
+          "covers"
+        ]
+      }
+    },
+    "claims": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "claim_id": {
+            "type": "string",
+            "pattern": "^C[0-9]+$"
+          },
+          "category": {
+            "enum": [
+              "inventory_boundary",
+              "environment",
+              "parameter_alignment",
+              "execution_metric",
+              "attribution",
+              "verdict"
+            ]
+          },
+          "kind": {
+            "enum": [
+              "fact",
+              "inference",
+              "unknown"
+            ]
+          },
+          "strength": {
+            "enum": [
+              "low",
+              "moderate",
+              "high"
+            ]
+          },
+          "citations": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "anchor": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "quote": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "anchor",
+                "quote"
+              ]
+            }
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "claim_id",
+          "category",
+          "kind",
+          "strength",
+          "citations",
+          "text"
+        ]
+      }
+    },
+    "provenance_boundary_ack": {
+      "const": true
+    },
+    "uncertainty": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "contract_values": {
+      "type": [
+        "object",
+        "null",
+        "array"
+      ]
+    }
+  },
+  "required": [
+    "comparisons",
+    "reproducibility_verdict",
+    "attributions",
+    "claims",
+    "provenance_boundary_ack",
+    "uncertainty"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

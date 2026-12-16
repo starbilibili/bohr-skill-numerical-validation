@@ -1,0 +1,26 @@
+{
+  "_example_notice": "ILLUSTRATIVE_SYNTHETIC_EXAMPLE_ONLY",
+  "case_id": "grid-demo",
+  "status": "complete",
+  "summary": "在当前合成网格上，中心差分通过，前向差分超差。不能推断原始实验结果。",
+  "metric_comparisons": [
+    {
+      "method_id": "M1",
+      "metric_id": "mae",
+      "measured_value": 0
+    },
+    {
+      "method_id": "M2",
+      "metric_id": "mae",
+      "measured_value": 0.25
+    }
+  ],
+  "reproducibility_verdict": {
+    "overall_verdict": "partially_reproducible",
+    "method_verdicts": {
+      "M1": "reproducible",
+      "M2": "not_reproducible"
+    },
+    "summary": "在当前合成网格上，中心差分通过，前向差分超差。不能推断原始实验结果。"
+  }
+}

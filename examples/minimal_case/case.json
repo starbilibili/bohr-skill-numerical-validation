@@ -1,0 +1,48 @@
+{
+  "case_id": "grid-demo",
+  "methods": [
+    "methods/method_a_exact.py",
+    "methods/method_b_drifted.py"
+  ],
+  "trial": "synthetic",
+  "missing": [
+    "original physical experiment data",
+    "original repository"
+  ],
+  "tolerance_contract": [
+    {
+      "metric_id": "mae",
+      "abs_tol": 0.01
+    }
+  ],
+  "output_contract": {
+    "result_json": {
+      "schema": {
+        "type": "object",
+        "properties": {
+          "case_id": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "complete",
+              "partial"
+            ]
+          },
+          "metric_comparisons": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "case_id",
+          "summary",
+          "status",
+          "metric_comparisons"
+        ]
+      }
+    }
+  }
+}

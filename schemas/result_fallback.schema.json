@@ -1,0 +1,74 @@
+{
+  "type": "object",
+  "properties": {
+    "case_id": {
+      "type": [
+        "string",
+        "integer"
+      ]
+    },
+    "status": {
+      "enum": [
+        "partial",
+        "complete"
+      ]
+    },
+    "reproducibility_verdict": {
+      "type": "object"
+    },
+    "synthetic_vs_original_boundary": {
+      "type": "object"
+    },
+    "environment_snapshot": {
+      "type": "object"
+    },
+    "inventory_summary": {
+      "type": "array"
+    },
+    "missing_declared_items": {
+      "type": "array"
+    },
+    "param_alignment": {
+      "type": "array"
+    },
+    "method_runs": {
+      "type": "array"
+    },
+    "metric_comparisons": {
+      "type": "array"
+    },
+    "attributions": {
+      "type": "array"
+    },
+    "claims": {
+      "type": "array"
+    },
+    "sources": {
+      "type": "array"
+    },
+    "uncertainty": {
+      "type": "array"
+    },
+    "change_records": {
+      "type": "array"
+    }
+  },
+  "required": [
+    "case_id",
+    "status",
+    "reproducibility_verdict",
+    "synthetic_vs_original_boundary",
+    "environment_snapshot",
+    "inventory_summary",
+    "missing_declared_items",
+    "param_alignment",
+    "method_runs",
+    "metric_comparisons",
+    "attributions",
+    "claims",
+    "sources",
+    "uncertainty",
+    "change_records"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

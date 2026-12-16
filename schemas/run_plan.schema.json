@@ -1,0 +1,183 @@
+{
+  "type": "object",
+  "properties": {
+    "declared_environment": {
+      "type": [
+        "object",
+        "null",
+        "array"
+      ]
+    },
+    "parameters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "param_id": {
+            "pattern": "^P[0-9]+$",
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target_methods": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "paper_value": {},
+          "code_default_value": {},
+          "actual_run_value": {},
+          "source_classification": {
+            "enum": [
+              "explicit_in_paper",
+              "inferred_from_code",
+              "user_or_default_override"
+            ]
+          },
+          "conflict_status": {
+            "enum": [
+              "aligned",
+              "paper_vs_code_default_mismatch",
+              "intentional_sensitivity_override",
+              "paper_vs_code_conflict_tested",
+              "unspecified"
+            ]
+          }
+        },
+        "required": [
+          "param_id",
+          "name",
+          "target_methods",
+          "paper_value",
+          "code_default_value",
+          "actual_run_value",
+          "source_classification",
+          "conflict_status"
+        ]
+      }
+    },
+    "methods": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "method_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]+$"
+          },
+          "asset_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "runner_mode": {
+            "enum": [
+              "cli_script",
+              "python_callable"
+            ]
+          },
+          "entrypoint": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "args": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "seeds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer"
+            }
+          },
+          "output_extractors": {
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "recompute_spec": {
+            "type": [
+              "object",
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "method_id",
+          "asset_id",
+          "runner_mode"
+        ]
+      }
+    },
+    "tolerance_contract": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "metric_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "baseline_value": {},
+          "baseline_anchor": {},
+          "baseline_quote": {},
+          "unit": {
+            "type": "string",
+            "minLength": 1
+          },
+          "comparison_rule": {
+            "enum": [
+              "abs_tol",
+              "rel_tol",
+              "abs_and_rel_tol",
+              "ci_overlap",
+              "direction_only",
+              "uncomparable_missing_baseline"
+            ]
+          },
+          "tol_source": {
+            "enum": [
+              "explicit_in_paper",
+              "case_specification",
+              "pre_registered_protocol"
+            ]
+          }
+        },
+        "required": [
+          "metric_id",
+          "baseline_value",
+          "baseline_anchor",
+          "baseline_quote",
+          "unit",
+          "comparison_rule",
+          "tol_source"
+        ]
+      }
+    }
+  },
+  "required": [
+    "declared_environment",
+    "parameters",
+    "methods",
+    "tolerance_contract"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

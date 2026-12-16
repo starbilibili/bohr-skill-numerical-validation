@@ -1,0 +1,242 @@
+{
+  "run_plan": {
+    "declared_environment": {
+      "numpy": "1.10.0",
+      "seed": 42
+    },
+    "parameters": [
+      {
+        "param_id": "P01",
+        "name": "h",
+        "target_methods": [
+          "M1"
+        ],
+        "paper_value": 0.125,
+        "paper_anchor": "paper/paper_excerpt.md:5",
+        "paper_quote": "The declared step h = 0.125 applies to both solvers.",
+        "code_default_value": 0.125,
+        "actual_run_value": 0.125,
+        "source_classification": "explicit_in_paper",
+        "conflict_status": "aligned",
+        "override_rationale": ""
+      },
+      {
+        "param_id": "P02",
+        "name": "h",
+        "target_methods": [
+          "M2"
+        ],
+        "paper_value": 0.125,
+        "paper_anchor": "paper/paper_excerpt.md:5",
+        "paper_quote": "The declared step h = 0.125 applies to both solvers.",
+        "code_default_value": 0.25,
+        "actual_run_value": 0.25,
+        "source_classification": "explicit_in_paper",
+        "conflict_status": "paper_vs_code_conflict_tested",
+        "override_rationale": "检验仓库默认步长偏离声明的影响。"
+      }
+    ],
+    "methods": [
+      {
+        "method_id": "M1",
+        "asset_id": "methods/method_a_exact.py@196070ba",
+        "runner_mode": "python_callable",
+        "inputs": [
+          "data/synthetic_validation_grid.csv"
+        ],
+        "seeds": [
+          42
+        ],
+        "output_extractors": [],
+        "recompute_spec": {
+          "path": "callable_output.json",
+          "prediction": "pred",
+          "truth_path": "data/synthetic_validation_grid.csv",
+          "truth": "truth",
+          "metrics": {
+            "mae": "mae"
+          }
+        },
+        "entrypoint": "solve",
+        "kwargs": {
+          "grid": "{input}/data/synthetic_validation_grid.csv",
+          "h": "{param:h}"
+        }
+      },
+      {
+        "method_id": "M2",
+        "asset_id": "methods/method_b_drifted.py@2035f1f4",
+        "runner_mode": "cli_script",
+        "inputs": [
+          "data/synthetic_validation_grid.csv"
+        ],
+        "seeds": [
+          42
+        ],
+        "output_extractors": [
+          {
+            "path": "stdout"
+          }
+        ],
+        "recompute_spec": {
+          "path": "pred.csv",
+          "prediction": "pred",
+          "truth_path": "data/synthetic_validation_grid.csv",
+          "truth": "truth",
+          "metrics": {
+            "mae": "mae"
+          }
+        },
+        "args": [
+          "--grid",
+          "{input}/data/synthetic_validation_grid.csv",
+          "--h",
+          "{param:h}"
+        ]
+      }
+    ],
+    "tolerance_contract": [
+      {
+        "tolerance_id": "T01",
+        "metric_id": "mae",
+        "baseline_value": 0.0,
+        "baseline_anchor": "paper/paper_excerpt.md:7",
+        "baseline_quote": "Table 1 reports MAE = 0.0 on the supplied grid.",
+        "unit": "absolute",
+        "comparison_rule": "abs_tol",
+        "abs_tol": 0.01,
+        "tol_source": "case_specification"
+      }
+    ]
+  },
+  "verification_payload": {
+    "comparisons": [
+      {
+        "method_id": "M1",
+        "metric_id": "mae",
+        "measured_value": 0
+      },
+      {
+        "method_id": "M2",
+        "metric_id": "mae",
+        "measured_value": 0.25
+      }
+    ],
+    "reproducibility_verdict": {
+      "overall_verdict": "partially_reproducible",
+      "method_verdicts": {
+        "M1": "reproducible",
+        "M2": "not_reproducible"
+      },
+      "summary": "在当前合成网格上，中心差分通过，前向差分超差。不能推断原始实验结果。"
+    },
+    "attributions": [
+      {
+        "attr_id": "ATTR01",
+        "primary_category": "parameter_mismatch",
+        "secondary_categories": [
+          "implementation_detail_diff"
+        ],
+        "evidence_refs": [
+          "P02",
+          "methods/method_b_drifted.py:15",
+          "methods/method_a_exact.py:8",
+          "methods/method_b_drifted.py:16"
+        ],
+        "explanation": "前向差分在平方函数上多出一个步长，中心差分抵消该项。默认步长放大了误差，自报值来自固定打印。",
+        "covers": [
+          "M2:mae",
+          "M1~M2:mae",
+          "M2:mae:mismatch"
+        ]
+      }
+    ],
+    "claims": [
+      {
+        "claim_id": "C01",
+        "category": "inventory_boundary",
+        "text": "仅提供合成网格。",
+        "kind": "fact",
+        "strength": "moderate",
+        "citations": [
+          {
+            "anchor": "paper/supplement_protocol.txt:1",
+            "quote": "Only the synthetic grid is provided."
+          }
+        ]
+      },
+      {
+        "claim_id": "C02",
+        "category": "environment",
+        "text": "论文依赖清单指定了 NumPy 版本。",
+        "kind": "fact",
+        "strength": "moderate",
+        "citations": [
+          {
+            "anchor": "requirements_declared.txt:1",
+            "quote": "numpy==1.10.0"
+          }
+        ]
+      },
+      {
+        "claim_id": "C03",
+        "category": "parameter_alignment",
+        "text": "论文明确声明步长。",
+        "kind": "fact",
+        "strength": "moderate",
+        "citations": [
+          {
+            "anchor": "paper/paper_excerpt.md:5",
+            "quote": "The declared step h = 0.125"
+          }
+        ]
+      },
+      {
+        "claim_id": "C04",
+        "category": "execution_metric",
+        "text": "前向方法有非零复算误差。",
+        "kind": "fact",
+        "strength": "moderate",
+        "citations": [
+          {
+            "anchor": "runs:M2:mae",
+            "quote": "0.25"
+          }
+        ]
+      },
+      {
+        "claim_id": "C05",
+        "category": "attribution",
+        "text": "前向差分未抵消一阶误差项。",
+        "kind": "inference",
+        "strength": "moderate",
+        "citations": [
+          {
+            "anchor": "methods/method_b_drifted.py:15",
+            "quote": "((x + h) ** 2 - x**2) / h"
+          }
+        ]
+      },
+      {
+        "claim_id": "C06",
+        "category": "verdict",
+        "text": "在当前合成网格上，中心差分通过，前向差分超差。不能推断原始实验结果。",
+        "kind": "inference",
+        "strength": "moderate",
+        "citations": [
+          {
+            "anchor": "runs:M1:mae",
+            "quote": "0.0"
+          }
+        ]
+      }
+    ],
+    "provenance_boundary_ack": true,
+    "uncertainty": [
+      "缺少原始实验数据，限于合成网格。",
+      "声明依赖与当前环境可能不同。"
+    ],
+    "contract_values": {}
+  },
+  "draft": "合成网格上的平方函数求导。"
+}

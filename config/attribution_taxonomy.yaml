@@ -1,0 +1,10 @@
+{
+ "sources":["explicit_in_paper","inferred_from_code","user_or_default_override"],
+ "conflicts":["aligned","paper_vs_code_default_mismatch","intentional_sensitivity_override","paper_vs_code_conflict_tested","unspecified"],
+ "verdicts":["reproducible","partially_reproducible","not_reproducible","indeterminate"],
+ "rules":{"all_pass":"reproducible","mixed":"partially_reproducible","all_fail":"not_reproducible","no_comparable":"indeterminate"},
+ "categories":["environment_mismatch","parameter_mismatch","data_missing_or_version","implementation_detail_diff","insufficient_paper_spec","numerical_stochastic_fluctuation"],
+ "units":{"ratio":1,"percent":0.01,"%":0.01,"permille":0.001,"bps":0.0001,"s":1,"ms":0.001},
+ "metrics":["mae","rmse","mse","max_abs_err","rel_l2_err","r2","accuracy","mean","std"],
+ "claims":["inventory_boundary","environment","parameter_alignment","execution_metric","attribution","verdict"]
+}
