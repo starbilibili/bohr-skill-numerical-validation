@@ -1,5 +1,8 @@
 # 怎样解释差异
 
+基于 work/verification_payload_skeleton.json 填报：comparisons 的 measured_value 取 runs_summary.json 聚合均值乘单位因子；_guide 提供可引用的 env/param/asset/missing 编号与 runs 锚点名录。严禁占位符（TODO/TBD/待填等），命中即退 2；西语 todo 与占位性病变不误伤。
+bwrap 不可用时运行器诚实降级 subprocess_isolated 并记 advisory，全部真实复算结果保留；多种子部分失败保留成功种子指标（partial_seeds_ok/failed_seeds），失败运行留存 stderr、返回码与种子，不得填零。
+退 2 时读 work/partial_diagnostics.json 的 blocking_details 与 fix_hints 修复后重跑；门禁失败另见 gate_report.json 与 final_reply_brief.md（<= 1100 字符）首个阻断门禁。
 先判断代码是否执行成功，再检查数据版本、参数与单位，最后解释数值残差。
 运行失败不能填零。证据只证明版本差异时，因果判断写 inference，并说明需要怎样的对照。
 

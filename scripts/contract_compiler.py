@@ -1,6 +1,7 @@
 import copy
 import json
 import sys
+import time
 from pathlib import Path
 
 from common import (
@@ -15,6 +16,7 @@ from common import (
     PLAN,
     RUN,
     TraceLogger,
+    bounded_print,
     compact,
     compact_anchors,
     csv_text,
@@ -22,12 +24,17 @@ from common import (
     get_contract,
     hashfile,
     load,
+    make_brief,
     obj,
+    page_items,
     parser,
+    project_to_contract,
     run_cli,
     set_status,
     spec_hash,
+    unique,
     write,
+    write_partial_diagnostics,
 )
 from diff_and_attribution import claim_line
 
@@ -149,30 +156,7 @@ def material(inv, env, r, d, notes):
     )
 
 
-def project(schema, base, extra, projection):
-    props = obj(schema.get("properties"))
-    combined = {**extra, **base}
-    for key, path in projection.items():
-        val = combined
-        for bit in path.removeprefix("$.").split("."):
-            val = val[int(bit)] if isinstance(val, list) else val[bit]
-        combined[key] = val
-    result = {}
-    for k, v in combined.items():
-        if schema.get("additionalProperties") is False and k not in props:
-            continue
-        s = obj(props.get(k))
-        if k == "summary" and isinstance(v, str):
-            if s.get("type") == "array":
-                v = [v]
-            if s.get("type") == "object":
-                v = {"text": v}
-        if k == "reproducibility_verdict" and s.get("type") == "string":
-            v = v["overall_verdict"]
-        if v is not None or k in (schema.get("required") or []):
-            result[k] = v
-    set_status(result, schema)
-    return result
+project = project_to_contract
 
 
 def fingerprints(w, inv):
@@ -210,13 +194,22 @@ def main(a):
         projection = {}
         result = project(schema, base, {}, projection)
     report = format_report(base, draft, a.append_missing_claims)
-    brief = "\n\n".join(
-        [
-            str(base["summary"]),
-            d["reproducibility_verdict"]["overall_verdict"],
-            *map(str, base["uncertainty"]),
-            "详见 repro_report.md 与两份 CSV。",
-        ]
+    strict_omitted = schema.get("additionalProperties") is False and "status" not in obj(
+        schema.get("properties")
+    )
+    brief = make_brief(
+        inv["case_id"],
+        "partial",
+        strict_omitted_status=strict_omitted,
+        boundary=inv[BOUND],
+        verdict=d["reproducibility_verdict"],
+        comparisons=d["comparisons"],
+        attributions=d["attributions"],
+        sandbox_backends=unique([r.get("sandbox_backend") for r in r["runs"]]),
+        missing_items=inv[MISSING],
+        uncertainty=base["uncertainty"],
+        stage="compiled_pending",
+        partial_diag_hint=bool(errors),
     )
     candidate = dict(
         result=result,
@@ -235,10 +228,46 @@ def main(a):
     write(o / "result.json", pending)
     for k, v in {**csvs(env, d), REPORT: report, BRIEF: brief}.items():
         write(o / k, v)
+    write_partial_diagnostics(
+        w,
+        dict(
+            case_id=inv["case_id"] or "unknown",
+            stage="compiled_pending",
+            internal_status="partial",
+            blocking_issues=errors,
+            advisory_issues=notes,
+            next_actions=["运行 consistency_auditor.py 完成 8 项门禁签发"],
+            contract_status="pending_gates",
+            strict_contract_omitted_keys=[
+                k for k in ("case_id", "status")
+                if schema.get("additionalProperties") is False
+                and k not in obj(schema.get("properties"))
+            ],
+            result_keys=sorted(result),
+            timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        ),
+    )
     log = TraceLogger(w)
     log.log("contract_compiler", input_sha256=hashfile(w / DIFF), sha256=hashfile(w / "candidate.json"))
     write(o / TRACE, log.read())
-    print("Pending gates", errors)
+    details, next_offset, has_more, _ = page_items(
+        errors, getattr(a, "offset", 0), getattr(a, "limit", 20), getattr(a, "max_chars", 3500)
+    )
+    bounded_print(
+        dict(
+            status="pending_gates",
+            artifacts=[REPORT, BRIEF, TRACE, "result.json", "param_alignment_matrix.csv", "metric_comparison.csv"],
+            result_keys=sorted(result),
+            brief_chars=len(brief),
+            blocking_issues=details,
+            blocking_count=len(errors),
+            offset=getattr(a, "offset", 0),
+            next_offset=next_offset,
+            has_more=has_more,
+        ),
+        getattr(a, "max_chars", 3500),
+        trim_list_keys=("artifacts",),
+    )
 
 
 if __name__ == "__main__":
@@ -246,4 +275,9 @@ if __name__ == "__main__":
     p.add_argument("--draft-report", type=Path)
     p.add_argument("--append-missing-claims", action="store_true")
     p.add_argument("--projection")
+    p.add_argument("--summary", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--max-chars", type=int, default=3500)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--limit", type=int, default=20)
     sys.exit(run_cli(main, p.parse_args()))

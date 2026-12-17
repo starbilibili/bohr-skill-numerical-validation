@@ -1,6 +1,8 @@
 """Offline publication checks. All probes stay in a private temporary directory."""
 
 import argparse
+import json
+import os
 import py_compile
 import re
 import subprocess
@@ -8,9 +10,63 @@ import sys
 import tempfile
 from pathlib import Path
 
-from common import ROOT, extract_pdf, load, mkdir, safe, write
+from common import (
+    ROOT,
+    bounded_json,
+    extract_pdf,
+    has_placeholder,
+    load,
+    make_brief,
+    mkdir,
+    paginate_text,
+    project_to_contract,
+    unwrap_contract,
+    validate,
+    write,
+)
 from method_runner import sandbox_safety_check
 from repro_inventory import scan
+
+
+def check_skill(root):
+    text = (root / "SKILL.md").read_text()
+    lines = text.splitlines()
+    assert 185 <= len(lines) <= 220, len(lines)
+    assert lines[0] == "---" and lines[1] == "name: numerical-paper-validation"
+    assert lines[2].startswith('description: "') and lines[2].endswith('"')
+    assert ": " not in lines[2][len('description: "'):-1]
+    assert "Use when" in lines[2] and "Do not use" in lines[2]
+    assert lines[3] == "---"
+    assert "16384" not in text and "16,384" not in text
+    assert not re.search(r"(?m)^\s*cd\s", text)
+    assert "set -e" not in text and "set -euo" not in text
+    assert not re.search(r"\bcat\s", text)
+    assert not re.search(r'\|\|\s*S="\$\(pwd\)"', text)
+    blocks = re.findall(r"(?ms)^~~~sh\n(.*?)^~~~", text) + re.findall(
+        r"(?ms)^```sh\n(.*?)^```", text
+    )
+    assert blocks
+    for block in blocks:
+        assert block.startswith("export PYTHONDONTWRITEBYTECODE=1\n"), block[:80]
+        assert 'S="${SKILL_DIR:-/skills/weekly-skill}"' in block
+        assert '[ -d "$S/scripts" ]' in block and "exit 2" in block
+        assert 'I="${INPUT_DIR:-/input}"' in block
+        assert 'W="${WORK_DIR:-/app/work}"' in block
+        assert 'O="${OUTPUT_DIR:-/app/output}"' in block
+        assert 'mkdir -p "$W" "$O"' in block
+    for term in ["4096", "< 3000 tokens", "contract_compiler.py", "/app/output/", "7 章"]:
+        assert term in text, term
+
+
+def check_submission(root):
+    doc = (root / "SUBMISSION.md").read_text()
+    assert re.findall("^## (.+)$", doc, re.M) == ["好任务", "好作品", "好效果"]
+    assert 55 <= len(doc.splitlines()) <= 68, len(doc.splitlines())
+    tail = doc.split("## 好效果")[1].strip().splitlines()
+    first = next(x for x in tail if x.strip())
+    assert first.startswith("**") and "不代表官方测试集得分" in first
+    assert "local_tests" not in doc
+    assert "67.00" not in doc and "74.00" not in doc
 
 
 def package(root, td, strict=False):
@@ -20,7 +76,7 @@ def package(root, td, strict=False):
     )
     files = [p for p in paths if p.is_file()]
     github = root / "GITHUB_URL.txt"
-    assert len(files) == 35 + int(github.is_file()), len(files)
+    assert len(files) == 38 + int(github.is_file()), len(files)
     size = 0
     banned = [
         "/Us" + "ers/",
@@ -46,28 +102,35 @@ def package(root, td, strict=False):
         if p.suffix in (".json", ".yaml"):
             load(p)
     assert size <= 2000000
-    s = (root / "SKILL.md").read_text()
-    assert (
-        re.match(r"^---\nname: numerical-paper-validation\ndescription: .+\n---", s)
-        and 175 <= len(s.splitlines()) <= 195
-    )
-    doc = (root / "SUBMISSION.md").read_text()
-    assert (
-        re.findall("^## (.+)$", doc, re.M) == ["好任务", "好作品", "好效果"]
-        and 50 <= len(doc.splitlines()) <= 70
-    )
+    check_skill(root)
+    check_submission(root)
     assert (
         load(root / "examples/sample_outputs/expected_result_example.json")["_example_notice"]
         == "ILLUSTRATIVE_SYNTHETIC_EXAMPLE_ONLY"
     )
+    for name in ("expected_report_excerpt.md", "expected_brief_excerpt.md"):
+        excerpt = (root / "examples/sample_outputs" / name).read_text()
+        assert excerpt.startswith("<!-- ILLUSTRATIVE_EXAMPLE_ONLY"), name
     if github.exists() or strict:
         urls = github.read_text().splitlines()
-        assert 1 <= len(urls) <= 2 and re.fullmatch(
-            r"https://github\.com/[\w.-]+/[\w.-]+(?:/[^ \n]*)?", urls[0]
-        )
-        if len(urls) == 2:
-            safe(root, urls[1])
+        assert len(urls) == 1, "GITHUB_URL.txt must be exactly one line"
+        assert re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+", urls[0]), urls[0]
     return len(files), size
+
+
+def strict_github(root):
+    import urllib.request
+
+    urls = (root / "GITHUB_URL.txt").read_text().splitlines()
+    assert len(urls) == 1 and re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+", urls[0])
+    owner, repo = urls[0].rsplit("/", 2)[1:]
+    for url in (urls[0], f"https://raw.githubusercontent.com/{owner}/{repo}/main/SKILL.md"):
+        with urllib.request.urlopen(url, timeout=10) as response:
+            assert response.status == 200, url
+            body = response.read().decode("utf8", errors="replace")
+        if url != urls[0]:
+            assert "name: numerical-paper-validation" in body
+    return "strict-github HTTP 200 x2"
 
 
 def pdf(scan_layer=False, locked=False):
@@ -126,6 +189,68 @@ def probes(td, stdlib):
         raise AssertionError("unsafe script passed")
 
 
+def v2_probes(td):
+    for text in ["todo el mundo", "sobre todo", "de todo tipo", "肝右叶占位性病变", "颅内占位性病变边界分析"]:
+        assert has_placeholder(text) is None, text
+    for text in ["todo", "TODO", "TODO: check", "TBD", "to be determined TBD", "placeholder", "待填", "请填写参数", "占位符"]:
+        assert has_placeholder(text), text
+    assert has_placeholder({"_guide": {"x": "TODO"}, "ok": "fine"}) is None
+    nested = {"items": [{"k": list(range(40)), "d": {"x": i}} for i in range(30)], "s": "x" * 9000}
+    for cap in (3500, 300, 60):
+        out = bounded_json(nested, cap)
+        assert len(out) <= cap and isinstance(json.loads(out), (dict, list))
+    text = "".join(f"line {i} " + "y" * 130 + "\n" for i in range(60)) + "z" * 9000
+    offset, consumed, pages = 0, 0, 0
+    while True:
+        page = paginate_text(text, offset, 3500)
+        assert page["consumed"] > 0
+        consumed += page["consumed"]
+        pages += 1
+        assert pages < 100
+        if not page["has_more"]:
+            break
+        assert page["next_offset"] > offset
+        offset = page["next_offset"]
+    assert consumed == len(text)
+    schema = unwrap_contract({
+        "$defs": {"base": {"properties": {"a": {"type": "string"}}, "required": ["a"]}},
+        "allOf": [
+            {"$ref": "#/$defs/base"},
+            {"properties": {"summary": {"type": ["string", "null"]}}, "additionalProperties": False},
+        ],
+    })
+    assert validate({"a": "x", "summary": None}, schema, []) == []
+    assert validate({"a": "x", "extra": 1}, schema, [])
+    projected = project_to_contract(
+        schema, {"a": "x", "summary": "s", "case_id": "c", "status": "partial"}, {}, {}
+    )
+    assert "case_id" not in projected and "status" not in projected
+    brief = make_brief(
+        "self-check", "partial",
+        verdict={"overall_verdict": "partially_reproducible", "method_verdicts": {"M1": "reproducible"}},
+        gates={str(i): ([] if i < 8 else ["brief empty"]) for i in range(1, 9)},
+        uncertainty=[f"u{i}" + "x" * 200 for i in range(40)],
+        partial_diag_hint=True,
+    )
+    assert len(brief) <= 1100
+    for token in ["数值验算简报", "总体结论", "门禁:", "产物:", "Gate 8"]:
+        assert token in brief, token
+    boot = mkdir(td / "boot")
+    mkdir(boot / "input")
+    result = subprocess.run(
+        [sys.executable, "-B", ROOT / "scripts/repro_inventory.py", "--bootstrap",
+         "--input", boot / "input", "--work", boot / "work", "--output", boot / "output"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 2, result.stderr
+    for name in ["scan_bootstrap.json", "run_plan_skeleton.json", "partial_diagnostics.json"]:
+        assert (boot / "work" / name).is_file(), name
+    for name in ["result.json", "final_reply_brief.md"]:
+        assert (boot / "output" / name).is_file(), name
+    assert len((boot / "output/final_reply_brief.md").read_text()) <= 1100
+    return "v2-probes ok"
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--stdlib-only", action="store_true")
@@ -133,16 +258,30 @@ def main():
     a = p.parse_args()
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         td = Path(tmp)
-        print("files, bytes", package(ROOT, td, a.strict_github))
+        files, size = package(ROOT, td, a.strict_github)
         probes(td, a.stdlib_only)
+        v2_probes(td)
+        demo = ROOT / "examples/run_minimal_demo.py"
+        env_default = dict(os.environ)
+        env_default.pop("S8_STDLIB_ONLY", None)
+        env_stdlib = dict(os.environ, S8_STDLIB_ONLY="1")
+        runs = [
+            ([sys.executable, "-B", demo], env_default),
+            ([sys.executable, "-B", "-S", demo, "--stdlib-only"], env_stdlib),
+        ]
         results = []
-        for flags in [[], ["--stdlib-only"]]:
-            out = subprocess.check_output(
-                [sys.executable, "-B", ROOT / "examples/run_minimal_demo.py", *flags], text=True
-            )
-            results.append(out.splitlines()[-1])
-        assert results[0] == results[1]
-        print("PASS", results[0])
+        for cmd, env in runs:
+            out = subprocess.check_output(cmd, text=True, env=env, timeout=120)
+            last = out.splitlines()[-1]
+            assert re.fullmatch(r"core_sha256 [0-9a-f]{64}", last), last
+            results.append(last.split()[-1])
+        assert results[0] == results[1], results
+        summary = dict(files=files, bytes=size, modes=["default", "-S --stdlib-only"],
+                       core_sha256=results[0])
+        if a.strict_github:
+            summary["github"] = strict_github(ROOT)
+        print(json.dumps(summary, ensure_ascii=False))
+        print("PASS core_sha256", results[0])
 
 
 if __name__ == "__main__":

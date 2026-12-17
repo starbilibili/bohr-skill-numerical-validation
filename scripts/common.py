@@ -1,6 +1,7 @@
 """Local parsers and shared I/O. All positions refer to the input, never a renamed copy."""
 
 import base64
+import copy
 import csv
 import hashlib
 import io
@@ -824,6 +825,7 @@ def clean(s):
 def extract_pdf(path, stdlib_only=False):
     path = Path(path).resolve()
     raw = path.read_bytes()
+    effective_stdlib = bool(stdlib_only) or os.environ.get("S8_STDLIB_ONLY") == "1"
     locked = bool(re.search(rb"/Encrypt\s+(?:\d+\s+\d+\s+R\b|<<)", raw))
     images = len(re.findall(rb"/Subtype\s*/Image\b", raw))
     issues = []
@@ -850,7 +852,7 @@ def extract_pdf(path, stdlib_only=False):
     if b"%%EOF" not in raw[-2048:] or b"%PDF-" not in raw[:1024]:
         issues.append("truncated_pdf")
     else:
-        if not stdlib_only:
+        if not effective_stdlib:
             for name, script in PDF_BACKENDS.items():
                 cmd = ["pdftotext", "-enc", "UTF-8", str(path), "-"]
                 if script:
@@ -1072,9 +1074,9 @@ def set_status(obj, schema, partial=False):
         return
     choices = props["status"].get("enum") if isinstance(props.get("status"), dict) else None
     aliases = (
-        ("partial", "incomplete", "failed", "error")
+        ("partial", "incomplete", "degraded", "partial_success", "warning", "needs_review", "pending", "failed", "error")
         if partial
-        else ("complete", "completed", "ok", "success", "done")
+        else ("complete", "completed", "ok", "success", "done", "passed", "verified")
     )
     if choices is not None:
         spellings = {v.lower(): v for v in choices if isinstance(v, str)}
@@ -1110,11 +1112,19 @@ ANNOTATIONS.update(
         "maxItems",
         "maxLength",
         "uniqueItems",
+        "$comment",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minProperties",
+        "maxProperties",
     ]
 )
 
 
 def resolve_refs(node, root, notes, stack=()):
+    if isinstance(node, bool):
+        return node
     if isinstance(node, list):
         return [resolve_refs(x, root, notes, stack) for x in node]
     if not isinstance(node, dict):
@@ -1128,18 +1138,55 @@ def resolve_refs(node, root, notes, stack=()):
         for bit in ref[2:].split("/"):
             target = target[bit.replace("~1", "/").replace("~0", "~")]
         extra = resolve_refs(target, root, notes, stack + (ref,))
-    return {
-        **extra,
-        **{
-            k: resolve_refs(v, root, notes, stack)
-            for k, v in node.items()
-            if k not in ("$ref", "$defs", "definitions")
-        },
+    own = {
+        k: resolve_refs(v, root, notes, stack)
+        for k, v in node.items()
+        if k not in ("$ref", "$defs", "definitions")
     }
+    if isinstance(extra, bool):
+        return own if own else extra
+    merged = {**extra, **own}
+    if isinstance(extra.get("properties"), dict) and isinstance(own.get("properties"), dict):
+        merged["properties"] = {**extra["properties"], **own["properties"]}
+    if isinstance(extra.get("required"), list) and isinstance(own.get("required"), list):
+        merged["required"] = unique(extra["required"] + own["required"])
+    return merged
 
 
-def contract(raw, notes):
+def flatten_schema(node, active=()):
+    """Merge same-level combinators into a properties/required view. Never descend into properties/items."""
+    if not isinstance(node, dict) or id(node) in active:
+        return {}
+    props = dict(obj(node.get("properties")))
+    req = list(seq(node.get("required")))
+    addl = node.get("additionalProperties")
+    for op in ("allOf", "anyOf", "oneOf"):
+        branches = [b for b in seq(node.get(op)) if isinstance(b, dict)]
+        if op != "allOf":
+            branches = [b for b in branches if b.get("type") != "null"]
+            if not branches or not all(
+                b.get("type") == "object" or "properties" in b for b in branches
+            ):
+                continue
+        for b in branches:
+            view = flatten_schema(b, active + (id(node),))
+            props.update(obj(view.get("properties")))
+            if op == "allOf":
+                req += seq(view.get("required"))
+                if view.get("additionalProperties") is False:
+                    addl = False
+    out = dict(props and {"properties": props} or {})
+    if req:
+        out["required"] = unique(req)
+    if addl is not None:
+        out["additionalProperties"] = addl
+    return out
+
+
+def contract(raw, notes=None):
     """Return a normalized object schema. Preserve prose for human review."""
+    if notes is None:
+        notes = []
     if not raw:
         notes.append("No contract supplied. Using fallback.")
         return {}
@@ -1212,6 +1259,17 @@ def contract(raw, notes):
         if "text_spec" in raw:
             return contract(str(raw["text_spec"]), notes)
     raw = resolve_refs(raw, raw, notes)
+    if any(op in raw for op in ("allOf", "anyOf", "oneOf")):
+        view = flatten_schema(raw)
+        if "properties" in view:
+            raw["properties"] = {**obj(view.get("properties")), **obj(raw.get("properties"))}
+        if "required" in view:
+            raw["required"] = unique(seq(view.get("required")) + seq(raw.get("required")))
+        if view.get("additionalProperties") is False:
+            raw["additionalProperties"] = False
+            for branch in seq(raw.get("allOf")):
+                if isinstance(branch, dict) and branch.get("additionalProperties") is False:
+                    branch["additionalProperties"] = True
     props = raw.get("properties") or raw.get("fields") or raw.get("required_fields")
     if "properties" in raw:
         props = obj(raw["properties"])
@@ -1231,9 +1289,15 @@ def contract(raw, notes):
     required = seq(raw.get("required")) + [k for k, v in props.items() if obj(v).get("required") is True]
     if "required_fields" in raw:
         required += list(props)
+    forced_type = "object"
+    for op in ("anyOf", "oneOf"):
+        if op in raw and any(
+            isinstance(b, dict) and b.get("type") == "null" for b in seq(raw[op])
+        ):
+            forced_type = ["object", "null"]
     return dict(
         {k: v for k, v in raw.items() if k in ANNOTATIONS},
-        type="object",
+        type=forced_type,
         properties=props,
         required=unique(required),
     )
@@ -1262,15 +1326,22 @@ def shape(spec, notes, key):
     return out
 
 
-def validate(value, spec, notes, path="$"):
+def validate(value, spec, notes, path="$", seen=None):
     if isinstance(spec, bool):
         return [] if spec else [path + ": disallowed"]
     spec = obj(spec)
-    if value is None and spec.get("nullable") is True:
-        return []
+    if seen is None:
+        seen = set()
+    if isinstance(value, (dict, list)):
+        marker = (id(spec), id(value))
+        if marker in seen:
+            return []
+        seen = seen | {marker}
     types = spec.get("type", [])
     types = types if isinstance(types, list) else [types]
     known = [t for t in types if isinstance(t, str) and t in TYPES]
+    if value is None and (spec.get("nullable") is True or "null" in known):
+        return []
     if len(known) != len(types):
         notes.append(f"{path}: unknown type {types}")
     if known and not any(
@@ -1281,13 +1352,13 @@ def validate(value, spec, notes, path="$"):
 
     def bound(key, default):
         v = spec.get(key)
-        return v if type(v) in (int, float) else default
+        return v if type(v) in (int, float) and math.isfinite(v) else default
 
     errors = []
     for op in ("anyOf", "oneOf", "allOf"):
         if op in spec:
             branches = seq(spec[op])
-            n = sum(not validate(value, b, notes, path) for b in branches)
+            n = sum(not validate(value, b, notes, path, seen) for b in branches)
             if not {"oneOf": n == 1, "anyOf": n > 0, "allOf": n == len(branches)}[op]:
                 errors.append(path + ": " + op)
     if isinstance(value, str):
@@ -1305,29 +1376,402 @@ def validate(value, spec, notes, path="$"):
     if isinstance(value, dict):
         props = spec.get("properties") or {}
         req = spec.get("required", [])
+        if len(value) < bound("minProperties", 0) or len(value) > bound(
+            "maxProperties", len(value)
+        ):
+            errors.append(path + ": properties count")
         for k in req if isinstance(req, list) else []:
             if k not in value:
                 errors.append(f"{path}.{k}: missing")
         for k, v in value.items():
             if k in props:
-                errors.extend(validate(v, props[k], notes, path + "." + k))
+                errors.extend(validate(v, props[k], notes, path + "." + k, seen))
             elif isinstance(spec.get("additionalProperties"), dict):
-                errors.extend(validate(v, spec["additionalProperties"], notes, path + "." + k))
+                errors.extend(validate(v, spec["additionalProperties"], notes, path + "." + k, seen))
             elif spec.get("additionalProperties") is False:
                 errors.append(f"{path}.{k}: unexpected")
     if isinstance(value, list):
         if len(value) < bound("minItems", 0):
             errors.append(path + ": minItems")
         for i, v in enumerate(value):
-            errors.extend(validate(v, spec.get("items", {}), notes, f"{path}[{i}]"))
+            errors.extend(validate(v, spec.get("items", {}), notes, f"{path}[{i}]", seen))
     if isinstance(value, str) and len(value) < bound("minLength", 0):
         errors.append(path + ": minLength")
-    if type(value) in (int, float) and not bound("minimum", value) <= value <= bound("maximum", value):
-        errors.append(path + ": range")
+    if type(value) in (int, float) and math.isfinite(value):
+        if not bound("minimum", value) <= value <= bound("maximum", value):
+            errors.append(path + ": range")
+        if "exclusiveMinimum" in spec and bound("exclusiveMinimum", value) >= value:
+            errors.append(path + ": exclusiveMinimum")
+        if "exclusiveMaximum" in spec and bound("exclusiveMaximum", value) <= value:
+            errors.append(path + ": exclusiveMaximum")
+        multiple = spec.get("multipleOf")
+        if type(multiple) in (int, float) and math.isfinite(multiple) and multiple > 0:
+            quotient = value / multiple
+            if abs(quotient - round(quotient)) > 1e-9 * max(1.0, abs(quotient)):
+                errors.append(path + ": multipleOf")
     return errors
 
 
 import argparse
+
+
+unwrap_contract = contract
+
+PLACEHOLDER_FULL = re.compile(
+    r"^\s*(?:todo|tbd|placeholder|pending|n/?a|none|待填|待填写|待补充|待完善|占位符"
+    r"|\[Sxx:Pyy\]|\[Pxx\]|<[^>]*placeholder[^>]*>)\s*$",
+    re.I,
+)
+PLACEHOLDER_INLINE = re.compile(
+    r"\bTODO\b|\bTBD\b|(?i:\b(?:TODO|TBD)\s*[:：]|\bplaceholder\b)"
+    r"|待填(?:写)?|待补充|待完善|这里填写|请填写|请替换|占位(?!性)"
+)
+PLACEHOLDER_RE = PLACEHOLDER_INLINE
+
+
+def placeholder_hit(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    full = PLACEHOLDER_FULL.match(text)
+    if full:
+        return text.strip()[:80]
+    inline = PLACEHOLDER_INLINE.search(text)
+    return inline.group(0)[:80] if inline else None
+
+
+def has_placeholder(value, skip_underscore=True, path="$"):
+    if isinstance(value, str):
+        hit = placeholder_hit(value)
+        return (True, path, hit) if hit else None
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if skip_underscore and isinstance(k, str) and k.startswith("_"):
+                continue
+            hit = has_placeholder(v, skip_underscore, path + "." + str(k))
+            if hit:
+                return hit
+        return None
+    if isinstance(value, list):
+        for i, v in enumerate(value):
+            hit = has_placeholder(v, skip_underscore, path + "[" + str(i) + "]")
+            if hit:
+                return hit
+    return None
+
+
+def strip_guide_keys(value):
+    if isinstance(value, dict):
+        return {
+            k: strip_guide_keys(v)
+            for k, v in value.items()
+            if not (isinstance(k, str) and k.startswith("_"))
+        }
+    if isinstance(value, list):
+        return [strip_guide_keys(v) for v in value]
+    return copy.deepcopy(value)
+
+
+def compact_json(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), default=str)
+
+
+def bounded_json(data, max_chars=3500, trim_list_keys=()):
+    if max_chars <= 0:
+        return dump(data)
+    out = compact_json(data)
+    if len(out) <= max_chars:
+        return out
+    work = copy.deepcopy(data)
+
+    def walk_lists(node, holder=None, key=None, path=()):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                yield from walk_lists(v, node, k, path + (str(k),))
+        elif isinstance(node, list):
+            yield holder, key, node, path
+            for i, v in enumerate(node):
+                yield from walk_lists(v, node, i, path + (i,))
+
+    def walk_strings(node, holder=None, key=None):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                yield from walk_strings(v, node, k)
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                yield from walk_strings(v, node, i)
+        elif isinstance(node, str):
+            yield holder, key, node
+
+    for _ in range(4096):
+        out = compact_json(work)
+        if len(out) <= max_chars:
+            return out
+        candidates = []
+        for idx, (holder, key, node, path) in enumerate(walk_lists(work)):
+            if len(node) > 1:
+                preferred = isinstance(key, str) and key in trim_list_keys
+                score = (int(preferred), len(compact_json(node)), len(node))
+                candidates.append((score, idx, holder, key, node))
+        if candidates:
+            best = max(candidates, key=lambda item: (item[0], -item[1]))
+            holder, key, node = best[2], best[3], best[4]
+            keep = max(1, len(node) // 2)
+            del node[keep:]
+            if isinstance(holder, dict) and isinstance(key, str):
+                holder[key + "_truncated"] = True
+            continue
+        strings = [
+            (len(v), idx, holder, key, v)
+            for idx, (holder, key, v) in enumerate(walk_strings(work))
+            if len(v) > 48
+        ]
+        if strings:
+            best = max(strings, key=lambda item: (item[0], -item[1]))
+            holder, key, v = best[2], best[3], best[4]
+            cut = max(24, len(v) // 2)
+            trimmed = v[:cut].rsplit(" ", 1)[0] if " " in v[:cut] else v[:cut]
+            holder[key] = trimmed + "... [truncated]"
+            continue
+        break
+    summary = str(data)
+    while True:
+        fallback = compact_json({"truncated": True, "summary": summary})
+        if len(fallback) <= max_chars:
+            return fallback
+        if not summary:
+            return compact_json({"truncated": True})[:max_chars] if max_chars >= 17 else "{}"
+        summary = summary[: max(0, len(summary) - max(16, len(fallback) - max_chars))]
+
+
+def bounded_print(data, max_chars=3500, trim_list_keys=()):
+    if max_chars <= 0:
+        sys.stdout.write(dump(data))
+        return
+    sys.stdout.write(bounded_json(data, max_chars - 1, trim_list_keys) + "\n")
+
+
+def paginate_text(text, offset=0, max_chars=3500):
+    offset = max(0, min(offset, len(text)))
+    budget = max(120, max_chars - 180)
+    rest = text[offset:]
+    if len(rest) <= budget:
+        return dict(text=rest, offset=offset, next_offset=None, has_more=False, consumed=len(rest))
+    chunk = rest[:budget]
+    cut = chunk.rfind("\n")
+    if cut >= 64:
+        chunk = chunk[: cut + 1]
+    if not chunk:
+        chunk = rest[:1]
+    nxt = offset + len(chunk)
+    return dict(text=chunk, offset=offset, next_offset=nxt, has_more=nxt < len(text), consumed=len(chunk))
+
+
+def logical_parts(text, width=1000):
+    parts = []
+    for line in text.splitlines() or [""]:
+        if len(line) <= width:
+            parts.append(line)
+        else:
+            parts.extend(line[i : i + width] for i in range(0, len(line), width))
+    return parts or [""]
+
+
+def page_items(items, offset=0, limit=20, max_chars=3500):
+    offset = max(0, min(offset, len(items)))
+    limit = max(1, limit)
+    budget = max(120, max_chars - 220)
+    out = []
+    used = 0
+    idx = offset
+    truncated_item = False
+    while idx < len(items) and len(out) < limit:
+        size = len(compact_json(items[idx])) + 1
+        if out and used + size > budget:
+            break
+        if not out and size > budget:
+            out.append(
+                dict(
+                    truncated_item_index=idx,
+                    item_truncated=True,
+                    preview=compact_json(items[idx])[: max(64, budget - 80)],
+                )
+            )
+            idx += 1
+            truncated_item = True
+            break
+        out.append(items[idx])
+        used += size
+        idx += 1
+    has_more = idx < len(items)
+    return out, (idx if has_more else None), has_more, truncated_item
+
+
+paginate_items = page_items
+
+
+def project_to_contract(schema, base, extra, projection):
+    props = obj(schema.get("properties"))
+    combined = {**extra, **base}
+    for key, path in projection.items():
+        val = combined
+        for bit in path.removeprefix("$.").split("."):
+            val = val[int(bit)] if isinstance(val, list) else val[bit]
+        combined[key] = val
+    result = {}
+    for k, v in combined.items():
+        if schema.get("additionalProperties") is False and k not in props:
+            continue
+        s = obj(props.get(k))
+        types = s.get("type") if isinstance(s.get("type"), list) else (
+            [s.get("type")] if s.get("type") else []
+        )
+        if k == "summary" and isinstance(v, str):
+            if "array" in types:
+                v = [v]
+            if "object" in types:
+                v = {"text": v}
+        if k == "reproducibility_verdict" and "string" in types and isinstance(v, dict):
+            v = v["overall_verdict"]
+        if v is not None or k in (schema.get("required") or []):
+            result[k] = v
+    set_status(result, schema)
+    return result
+
+
+def fallback_base(case_id, summary, uncertainty):
+    return dict(
+        case_id=case_id,
+        summary=summary,
+        reproducibility_verdict=dict(
+            overall_verdict="indeterminate", method_verdicts={}, summary=summary
+        ),
+        synthetic_vs_original_boundary={},
+        provenance_and_scope_boundary={},
+        environment_snapshot={},
+        inventory_summary=[],
+        missing_declared_items=[],
+        param_alignment=[],
+        method_runs=[],
+        metric_comparisons=[],
+        attributions=[],
+        claims=[],
+        sources=[],
+        uncertainty=list(uncertainty),
+        change_records=["bootstrap fallback"],
+    )
+
+
+def fit_line(text, cap):
+    text = str(text)
+    if len(text) <= cap:
+        return text
+    cut = text[:cap]
+    for sep in ("; ", ";", ", ", ",", " ", "、", "，"):
+        pos = cut.rfind(sep)
+        if pos >= cap // 2:
+            return cut[:pos] + "…"
+    return cut[: cap - 1] + "…"
+
+
+def make_brief(
+    case_id,
+    publish_status,
+    strict_omitted_status=False,
+    boundary=None,
+    verdict=None,
+    comparisons=(),
+    attributions=(),
+    gates=None,
+    sandbox_backends=(),
+    missing_items=(),
+    uncertainty=(),
+    artifacts=None,
+    stage="final",
+    partial_diag_hint=False,
+):
+    header = [
+        "# 数值验算简报 · " + fit_line(case_id, 48),
+        "发布状态: " + str(publish_status)
+        + (" (result.json依封闭契约省略status)" if strict_omitted_status else ""),
+        "阶段: " + str(stage) + " | 边界: " + str(obj(boundary).get("provenance_class") or "unknown"),
+    ]
+    v = obj(verdict)
+    grading = ["总体结论: " + str(v.get("overall_verdict") or "pending")]
+    mv = obj(v.get("method_verdicts"))
+    if mv:
+        grading.append(fit_line(" ".join(f"{m}: {s}" for m, s in mv.items()), 180))
+    metric_bits = [
+        f"{c.get('method_id')}.{c.get('metric_id')}={c.get('measured_value')} [{c.get('status')}]"
+        for c in comparisons
+    ]
+    if metric_bits:
+        grading.append(fit_line("; ".join(metric_bits), 240))
+    gates = obj(gates)
+    order = sorted(gates, key=lambda k: int(k) if str(k).isdigit() else 99)
+    passed = sum(1 for k in order if not gates[k])
+    first_fail = next(
+        (f"Gate {k}: {str(arr(gates[k])[0] if arr(gates[k]) else gates[k])[:80]}"
+         for k in order if gates[k]),
+        None,
+    )
+    middle = []
+    if first_fail:
+        middle.append(first_fail)
+    attr_bits = [
+        f"{a.get('attr_id')}:{a.get('primary_category')}" for a in attributions
+    ]
+    middle.append(fit_line(f"归因({len(attributions)}): " + (", ".join(attr_bits) or "无"), 160))
+    backends = unique([str(x) for x in sandbox_backends])
+    sandbox_line = "沙箱: " + (", ".join(backends) or "n/a")
+    if "subprocess_isolated" in backends:
+        sandbox_line += " (bwrap不可用诚实降级)"
+    middle.append(fit_line(sandbox_line, 120))
+    middle.append(f"缺失资产: {len(missing_items)} 项")
+    middle.append(
+        (f"门禁: {passed}/{len(order)}" + (" [阻断]" if first_fail else ""))
+        if order else "门禁: 待核验 (8 项)"
+    )
+    names = artifacts or [
+        "result.json", "repro_report.md", "param_alignment_matrix.csv",
+        "metric_comparison.csv", "tool_trace.json", "final_reply_brief.md",
+    ]
+    if partial_diag_hint or first_fail or str(publish_status) == "partial":
+        names = list(names) + ["gate_report.json", "partial_diagnostics.json"]
+    footer = ["产物: " + ", ".join(names)]
+    reserved = "\n".join(header + grading + middle + footer)
+    elastic = []
+    budget = 1100 - len(reserved) - 1
+    summary = string(v.get("summary"))
+    candidates = ([summary] if summary else []) + [string(x) for x in uncertainty]
+    for text in candidates:
+        if not text or text.startswith("ignored "):
+            continue
+        line = fit_line(text, 160)
+        if len(line) + 1 <= budget:
+            elastic.append(line)
+            budget -= len(line) + 1
+        if len(elastic) >= 3:
+            break
+    brief = "\n".join(header + grading + middle + elastic + footer)
+    while len(brief) > 1100 and elastic:
+        elastic.pop()
+        brief = "\n".join(header + grading + middle + elastic + footer)
+    shrinkable = [(grading, i) for i in range(1, len(grading))] + [
+        (middle, i) for i in range(len(middle)) if not middle[i].startswith(("门禁:", "Gate "))
+    ]
+    while len(brief) > 1100 and shrinkable:
+        seq_ref, idx = max(shrinkable, key=lambda pair: len(pair[0][pair[1]]))
+        current = seq_ref[idx]
+        if len(current) <= 24:
+            shrinkable.remove((seq_ref, idx))
+            continue
+        seq_ref[idx] = fit_line(current, max(24, len(current) - (len(brief) - 1100) - 1))
+        brief = "\n".join(header + grading + middle + elastic + footer)
+    return brief
+
+
+def write_partial_diagnostics(work, payload):
+    write(Path(work) / "partial_diagnostics.json", payload)
 
 
 def mode(path, bits):

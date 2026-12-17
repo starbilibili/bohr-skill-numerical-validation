@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from common import TraceLogger, dump, hashfile, mkdir, parser, run_cli, signature, write
+from common import TraceLogger, bounded_print, hashfile, mkdir, parser, run_cli, signature, write
 
 
 def execute(cmd, w, name, timeout, env=None, cwd=None):
@@ -62,7 +62,7 @@ def main(a):
             status="error" if result["returncode"] else "ok",
             **result,
         )
-        print(dump(result))
+        bounded_print(result, a.max_chars, trim_list_keys=("command",))
         if not result["returncode"]:
             break
     return result["returncode"]
@@ -72,5 +72,7 @@ if __name__ == "__main__":
     p = parser()
     p.add_argument("--timeout", type=float, default=45)
     p.add_argument("--retries", type=int, default=0)
+    p.add_argument("--max-chars", type=int, default=3500)
+    p.add_argument("--summary", action="store_true")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     sys.exit(run_cli(main, p.parse_args()))

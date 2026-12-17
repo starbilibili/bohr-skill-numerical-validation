@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "partial_diagnostics.json / scan_bootstrap.json contract",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["case_id", "stage", "internal_status", "blocking_issues", "advisory_issues", "next_actions"],
+  "properties": {
+    "case_id": {"type": ["string", "null"]},
+    "stage": {
+      "enum": ["bootstrap", "inventory", "param_env_audit", "method_run", "diff_audit", "compiled_pending", "gate_failed", "complete"]
+    },
+    "internal_status": {"enum": ["partial", "complete"]},
+    "blocking_issues": {"type": "array", "items": {"type": "string"}},
+    "advisory_issues": {"type": "array", "items": {"type": "string"}},
+    "next_actions": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "contract_status": {"type": "string"},
+    "strict_contract_omitted_keys": {"type": "array", "items": {"type": "string"}},
+    "result_keys": {"type": "array", "items": {"type": "string"}},
+    "gates": {"type": "object"},
+    "missing_declared_items": {"type": "array"},
+    "blocking_details": {"type": "array"},
+    "fix_hints": {"type": "array", "items": {"type": "string"}},
+    "failed_runs": {"type": "array"},
+    "timestamp_utc": {"type": "string"}
+  }
+}

@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import math
+import os
 import re
 import shutil
 import statistics
@@ -12,13 +13,16 @@ import time
 from pathlib import Path
 
 from common import (
+    ENV,
     INV,
     LOCK,
     PLAN,
     POL,
     RUN,
+    TAX,
     TraceLogger,
     arr,
+    bounded_print,
     decode_text,
     dump,
     hashfile,
@@ -28,6 +32,7 @@ from common import (
     mode,
     number,
     obj,
+    page_items,
     parser,
     replay,
     rows,
@@ -36,6 +41,7 @@ from common import (
     signature,
     unique,
     write,
+    write_partial_diagnostics,
 )
 from param_and_env_auditor import per
 from tool_runner import execute
@@ -448,7 +454,7 @@ def single(w, plan, inv, m, seed, timeout):
         ]
         env = dict(POL["env"], PYTHONHASHSEED=str(seed), ALL_PROXY="http://127.0.0.1:0")
         env.update(HOME=work_dir, TMPDIR=work_dir)
-        if not plan.get("stdlib_only"):
+        if not plan.get("stdlib_only") and os.environ.get("S8_STDLIB_ONLY") != "1":
             env["USE_NUMPY"] = "1"
         r["timeout"] = min(timeout, POL["max_timeout"], m.get("timeout") or timeout)
         r["environment"] = env
@@ -484,27 +490,107 @@ def aggregate(runs):
     for mid in sorted({r["method_id"] for r in runs}):
         rr = [r for r in runs if r["method_id"] == mid]
         stats = {}
-        for k in sorted(set.intersection(*(set(r["metrics"]) for r in rr))):
-            vals = [r["metrics"][k] for r in rr]
-            stats[k] = dict(
+        all_keys = sorted({k for r in rr for k in r.get("metrics") or {}})
+        for k in all_keys:
+            vals = [r["metrics"][k] for r in rr if k in (r.get("metrics") or {})]
+            if not vals:
+                continue
+            stat = dict(
                 mean=statistics.fmean(vals),
                 std=statistics.pstdev(vals),
                 min=min(vals),
                 max=max(vals),
                 n=len(vals),
                 source="recomputed"
-                if all(k in r["recomputed_metrics"] for r in rr)
+                if all(k in (r.get("recomputed_metrics") or {}) for r in rr)
                 else "self_reported",
             )
+            if len(vals) < len(rr):
+                stat["partial_seeds_ok"] = len(vals)
+                stat["total_seeds"] = len(rr)
+                stat["failed_seeds"] = [
+                    r["seed"] for r in rr if k not in (r.get("metrics") or {})
+                ]
+            stats[k] = stat
         out[mid] = stats
     return out
+
+
+def build_verification_skeleton(plan, summary, inv, env):
+    mids = [m["method_id"] for m in rows(plan.get("methods"))]
+    comparisons = [
+        dict(method_id=mid, metric_id=t["metric_id"], measured_value=None)
+        for t in rows(plan.get("tolerance_contract"))
+        for mid in sorted(arr(t.get("target_methods")) or mids)
+    ]
+    covers = [
+        c["method_id"] + ":" + c["metric_id"]
+        for c in comparisons
+    ]
+    categories = TAX["claims"]
+    claims = [
+        dict(
+            claim_id=f"C{i + 1:02}",
+            category=cat,
+            text="",
+            kind="",
+            strength="",
+            citations=[dict(anchor="", quote="")],
+        )
+        for i, cat in enumerate(categories)
+    ]
+    return dict(
+        comparisons=comparisons,
+        reproducibility_verdict=dict(
+            overall_verdict="", method_verdicts={mid: "" for mid in mids}, summary=""
+        ),
+        attributions=[
+            dict(
+                attr_id="ATTR01",
+                primary_category="",
+                secondary_categories=[],
+                evidence_refs=[],
+                explanation="",
+                covers=covers,
+            )
+        ],
+        claims=claims,
+        provenance_boundary_ack=False,
+        uncertainty=[],
+        contract_values={},
+        _guide=dict(
+            aggregates=summary.get("aggregates"),
+            env_ids=[x["env_id"] for x in arr(env.get("env_comparison"))],
+            param_ids=[x["param_id"] for x in arr(env.get("param_alignment"))],
+            asset_ids=[x["asset_id"] for x in arr(inv.get("assets"))],
+            missing_ids=[x["item_id"] for x in arr(inv.get("missing_declared_items"))],
+            runs_anchors=[
+                "runs:" + mid + ":" + k
+                for mid, g in obj(summary.get("aggregates")).items()
+                for k in g
+            ],
+            notice="measured_value 取 aggregates 均值乘单位因子；严禁 TODO/TBD/占位符；失败运行不得填零。",
+        ),
+    )
 
 
 def main(a):
     w = a.work
     errors = lock_errors(w)
     if errors:
-        print(errors)
+        write_partial_diagnostics(
+            w,
+            dict(
+                case_id="unknown",
+                stage="method_run",
+                internal_status="partial",
+                blocking_issues=errors,
+                advisory_issues=[],
+                next_actions=["重跑 param_and_env_auditor.py 恢复参数锁后重试"],
+                timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            ),
+        )
+        bounded_print(dict(status="blocked", blocking_issues=errors), getattr(a, "max_chars", 3500))
         return 2
     inv = load(w / INV)
     plan = load(w / PLAN)
@@ -524,12 +610,62 @@ def main(a):
         **{k: v for k, v in load(w / LOCK).items() if k.endswith("sha256")},
     )
     write(w / RUN, summary)
+    env = load(w / ENV)
+    skeleton_path = w / "verification_payload_skeleton.json"
+    write(skeleton_path, build_verification_skeleton(plan, summary, inv, env))
+    if errors:
+        write_partial_diagnostics(
+            w,
+            dict(
+                case_id=inv.get("case_id") or "unknown",
+                stage="method_run",
+                internal_status="partial",
+                blocking_issues=errors,
+                advisory_issues=summary["advisory_issues"],
+                next_actions=["检查失败运行的 stderr/returncode/seed，修复后重跑 method_runner.py"],
+                failed_runs=[
+                    dict(run_id=r["run_id"], run_status=r["run_status"],
+                         returncode=r.get("returncode"), stderr=r.get("stderr"), error=r.get("error"))
+                    for r in results if r["run_status"] != "ok"
+                ],
+                timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            ),
+        )
     TraceLogger(w).log("method_runner", input_sha256=hashfile(w / PLAN), sha256=hashfile(w / RUN))
-    print(dump(summary["aggregates"]), errors)
+    runs_slice, next_offset, has_more, truncated = page_items(
+        [
+            {k: r.get(k) for k in ("run_id", "method_id", "seed", "run_status", "returncode", "metrics", "sandbox_backend")}
+            for r in results
+        ],
+        getattr(a, "offset", 0),
+        getattr(a, "limit", 20),
+        getattr(a, "max_chars", 3500),
+    )
+    bounded_print(
+        dict(
+            status="blocked" if errors else "ok",
+            aggregates=summary["aggregates"],
+            runs_slice=runs_slice,
+            offset=getattr(a, "offset", 0),
+            next_offset=next_offset,
+            has_more=has_more,
+            blocking_issues=errors,
+            advisory_issues=summary["advisory_issues"],
+            skeleton_path=str(skeleton_path),
+        ),
+        getattr(a, "max_chars", 3500),
+        trim_list_keys=("runs_slice", "advisory_issues"),
+    )
     return 2 if errors else 0
 
 
 if __name__ == "__main__":
     p = parser()
     p.add_argument("--timeout", type=float, default=POL["default_timeout"])
+    p.add_argument("--summary", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--max-chars", type=int, default=3500)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--emit-skeleton", action="store_true")
     sys.exit(run_cli(main, p.parse_args()))

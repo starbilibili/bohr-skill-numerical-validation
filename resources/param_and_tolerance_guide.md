@@ -1,5 +1,8 @@
 # 参数、数据和容差
 
+基于 work/run_plan_skeleton.json 填报：骨架已预填 method_id、真实 asset_id、AST code_default_value/code_anchor/code_quote 与 case 给定的容差协议字段；裁决与引句字段（paper_value、paper_anchor、paper_quote、actual_run_value、source_classification、conflict_status、override_rationale、baseline_*）留空待核对原文后填写。
+未填的可选空参数槽（全部裁决字段为空且未被 {param:名称} 引用）会被审计安全跳过并记 advisory_issues；半填残缺、被引用或含占位符的槽绝不跳过。
+严禁 TODO/TBD/placeholder/待填/占位符等占位文本，命中即退 2；西语小写 todo（todo el mundo）与临床占位性病变等真实语义不误伤。_ 前缀引导键仅供阅读，不参与锁校验。
 先把论文每个超参数的名称、单位、值、来源页行记入表。逐一比对 AST 默认值、实际入口和显式传参。
 参数名称使用函数形参，CLI 选项默认将下划线改为连字符。特殊名称另填 cli_flag。
 同一参数可按方法拆行，或用以方法 ID 为键的 code_default_value 与 actual_run_value。

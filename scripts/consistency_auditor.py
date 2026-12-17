@@ -1,5 +1,6 @@
 import copy
 import sys
+import time
 from pathlib import Path
 
 from common import (
@@ -14,12 +15,15 @@ from common import (
     PLAN,
     RUN,
     TraceLogger,
+    bounded_print,
     downgrade,
     get_contract,
     hashfile,
     load,
     lock_errors,
+    make_brief,
     obj,
+    page_items,
     parser,
     safe,
     set_status,
@@ -28,6 +32,7 @@ from common import (
     unique,
     validate_against_contract,
     write,
+    write_partial_diagnostics,
 )
 from contract_compiler import (
     BRIEF,
@@ -105,7 +110,13 @@ def check(a, c, schema, checks):
         errors = validate_against_contract(c["result"], schema, [])
         if c["result"] != project(schema, base, d["contract_values"], c["projection"]):
             errors.append("projection drift")
-        if c["result"].get("case_id", inv["case_id"]) != inv["case_id"] or inv["case_id"] is None:
+        strict_no_case_id = schema.get("additionalProperties") is False and "case_id" not in obj(
+            schema.get("properties")
+        )
+        if strict_no_case_id:
+            if inv["case_id"] is None:
+                errors.append("case_id")
+        elif c["result"].get("case_id", inv["case_id"]) != inv["case_id"] or inv["case_id"] is None:
             errors.append("case_id")
         return errors
 
@@ -209,10 +220,12 @@ def main(a):
     checks = {str(i): ["not evaluated"] for i in range(1, 9)}
     schema = {}
     result = {}
+    inv = {}
     try:
         c = load(w / "candidate.json")
         result = obj(c["result"])
         schema = get_contract(load(a.case), [])
+        inv = load(w / INV)
         check(a, c, schema, checks)
     except Exception as e:
         checks["8"] = [type(e).__name__ + " " + str(e)]
@@ -236,6 +249,47 @@ def main(a):
         w / "gate_report.json",
         dict(gates=checks, blocking_issues=errors, status="partial" if errors else "complete"),
     )
+    if errors:
+        strict_omitted = schema.get("additionalProperties") is False and "status" not in obj(
+            schema.get("properties")
+        )
+        try:
+            d = load(w / DIFF)
+            r = load(w / RUN)
+            brief = make_brief(
+                inv.get("case_id") or result.get("case_id") or "unknown",
+                result.get("status") or "partial",
+                strict_omitted_status=strict_omitted,
+                boundary=inv.get(BOUND),
+                verdict=d.get("reproducibility_verdict"),
+                comparisons=d.get("comparisons") or (),
+                attributions=d.get("attributions") or (),
+                gates=checks,
+                sandbox_backends=unique(
+                    [x.get("sandbox_backend") for x in r.get("runs") or []]
+                ),
+                missing_items=inv.get(MISSING) or (),
+                uncertainty=d.get("uncertainty") or (),
+                stage="gate_failed",
+                partial_diag_hint=True,
+            )
+            write(o / BRIEF, brief)
+        except Exception:
+            pass
+        write_partial_diagnostics(
+            w,
+            dict(
+                case_id=inv.get("case_id") or result.get("case_id") or "unknown",
+                stage="gate_failed",
+                internal_status="partial",
+                blocking_issues=errors,
+                advisory_issues=[],
+                next_actions=["按首个失败门禁修复后重跑 contract_compiler.py 与 consistency_auditor.py"],
+                gates=checks,
+                result_keys=sorted(result),
+                timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            ),
+        )
     log = TraceLogger(w)
     try:
         log.log(
@@ -247,9 +301,36 @@ def main(a):
             write(o / TRACE, log.read())
     except ValueError:
         pass
-    print(errors or "8/8 complete")
+    details, next_offset, has_more, _ = page_items(
+        errors, getattr(a, "offset", 0), getattr(a, "limit", 20), getattr(a, "max_chars", 3500)
+    )
+    bounded_print(
+        dict(
+            status="partial" if errors else "complete",
+            gates_passed=sum(1 for v in checks.values() if not v),
+            total_gates=8,
+            blocking_issues=details,
+            blocking_count=len(errors),
+            offset=getattr(a, "offset", 0),
+            next_offset=next_offset,
+            has_more=has_more,
+            next_actions=(
+                ["检查 gate_report.json 与 partial_diagnostics.json 的首个失败门禁"]
+                if errors else ["按 final_reply_brief.md 交付"]
+            ),
+            result_keys=sorted(result),
+            brief_path=str(o / BRIEF),
+        ),
+        getattr(a, "max_chars", 3500),
+    )
     return 2 if errors else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(parser(True).parse_args()))
+    p = parser(True)
+    p.add_argument("--summary", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--max-chars", type=int, default=3500)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--limit", type=int, default=20)
+    sys.exit(main(p.parse_args()))

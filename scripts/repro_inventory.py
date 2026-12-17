@@ -1,5 +1,6 @@
 """Read-only inventory. Never import an input module."""
 
+import argparse
 import ast
 import json
 import math
@@ -7,27 +8,37 @@ import operator
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from common import (
     BODY_HEADING,
     INV,
+    ROOT,
     TraceLogger,
     arr,
+    bounded_print,
     decode_text,
     digest,
     dump,
     extract_pdf,
+    fallback_base,
     get_contract,
     hashfile,
     lines,
     load,
+    make_brief,
+    mkdir,
     obj,
+    page_items,
     parse_structured_doc,
-    parser,
+    project_to_contract,
+    rows,
     run_cli,
     set_status,
+    unique,
     write,
+    write_partial_diagnostics,
 )
 
 SKIP = set("rubric criteria weights output_contract examples schema gold scoring evaluation".split())
@@ -83,6 +94,7 @@ def defaults(text):
     result = []
     entries = []
     constants = {}
+    source_lines = text.splitlines()
 
     def add(name, n, kind):
         if not n:
@@ -92,7 +104,12 @@ def defaults(text):
             dump(val)
         except Exception:
             val = constants.get(ast.unparse(n), ast.unparse(n))
-        result.append(dict(name=name, value=val, line=n.lineno, kind=kind))
+        quote = (
+            source_lines[n.lineno - 1].strip()
+            if 0 < n.lineno <= len(source_lines)
+            else ""
+        )
+        result.append(dict(name=name, value=val, line=n.lineno, kind=kind, code_quote=quote))
         if kind == "constant":
             constants[name] = val
 
@@ -265,24 +282,336 @@ def boundaries(source, assets):
     return list(missing.values()), boundary
 
 
+def declared_methods(case):
+    return {
+        s
+        for k, s in facts(case)
+        if re.search(r"\.(methods|candidate_methods|implementations|scripts|solvers|models)\.", k)
+        and s.endswith(".py")
+    }
+
+
+def build_run_plan_skeleton(case, assets=(), top_py=(), data_candidates=(), env_manifests=()):
+    case = obj(case)
+    declared = declared_methods(case)
+    method_assets = sorted(
+        [a for a in assets if a.get("kind") == METHOD],
+        key=lambda a: (not a.get("declared_method"), a["path"]),
+    )
+    if not method_assets:
+        method_assets = [
+            dict(
+                path=p,
+                asset_id=p + "@" + digest(p.encode())[:8],
+                kind=METHOD,
+                declared_method=p in declared,
+                defaults=[],
+                entrypoints=[],
+            )
+            for p in unique(sorted(declared) + list(top_py))
+        ]
+    methods = []
+    parameters = []
+    seen = set()
+    for i, asset in enumerate(method_assets, 1):
+        mid = f"M{i}"
+        entries = arr(asset.get("entrypoints"))
+        funcs = [e["function"] for e in entries if "function" in e]
+        methods.append(
+            dict(
+                method_id=mid,
+                asset_id=asset["asset_id"],
+                runner_mode="cli_script" if any("cli" in e for e in entries) else "python_callable",
+                entrypoint=funcs[0] if funcs else None,
+                args=[],
+                kwargs={},
+                inputs=[],
+                seeds=[42],
+                output_extractors=[],
+                recompute_spec=None,
+            )
+        )
+        for d in arr(asset.get("defaults")):
+            key = (d["name"], mid)
+            if key in seen:
+                continue
+            seen.add(key)
+            parameters.append(
+                dict(
+                    param_id=f"P{len(parameters) + 1:02}",
+                    name=d["name"],
+                    target_methods=[mid],
+                    code_default_value=d.get("value"),
+                    code_anchor=f"{asset['path']}:{d.get('line')}",
+                    code_quote=d.get("code_quote", ""),
+                    paper_value=None,
+                    paper_anchor="",
+                    paper_quote="",
+                    actual_run_value=None,
+                    source_classification="",
+                    conflict_status="",
+                    override_rationale="",
+                    _optional=True,
+                )
+            )
+    tolerance = []
+    for t in rows(case.get("tolerance_contract")):
+        slot = dict(
+            metric_id=t.get("metric_id"),
+            baseline_value=None,
+            baseline_anchor="",
+            baseline_quote="",
+            unit="",
+            comparison_rule="",
+            tol_source="",
+        )
+        for k in ("abs_tol", "rel_tol", "target_methods", "unit", "comparison_rule"):
+            if k in t:
+                slot[k] = t[k]
+        tolerance.append(slot)
+    return dict(
+        declared_environment={"python": None, "seed": None, "packages": {}},
+        methods=methods,
+        parameters=parameters,
+        tolerance_contract=tolerance,
+        _guide=dict(
+            source_classification=["explicit_in_paper", "inferred_from_code", "user_or_default_override"],
+            conflict_status=[
+                "aligned", "paper_vs_code_default_mismatch", "intentional_sensitivity_override",
+                "paper_vs_code_conflict_tested", "unspecified",
+            ],
+            comparison_rule=[
+                "abs_tol", "rel_tol", "abs_and_rel_tol", "ci_overlap", "direction_only",
+                "uncomparable_missing_baseline",
+            ],
+            data_candidates=list(data_candidates),
+            env_manifests=list(env_manifests),
+            notice="骨架只读参考：_ 前缀键不参与锁校验；裁决与引句字段须核对原文后填写；严禁 TODO/TBD/占位符；未填可选空参数槽会被安全跳过并记 advisory。",
+        ),
+    )
+
+
+def write_fallback_outputs(a, stage, blocking, advisory=(), case=None, scan=None):
+    w = mkdir(Path(a.work))
+    case = obj(case)
+    notes = []
+    schema = get_contract(case, notes)
+    case_id = case.get("case_id") or "unknown"
+    if scan is not None:
+        write(w / "scan_bootstrap.json", scan)
+    skeleton_path = getattr(a, "skeleton_out", None) or w / "run_plan_skeleton.json"
+    if not Path(skeleton_path).exists():
+        write(
+            skeleton_path,
+            build_run_plan_skeleton(case, top_py=(scan or {}).get("top_py", ())),
+        )
+    next_actions = [
+        "修复输入可读性与 case.json 后重跑 repro_inventory.py --bootstrap",
+        "检查 partial_diagnostics.json 的 blocking_details 与 fix_hints",
+    ]
+    write_partial_diagnostics(
+        w,
+        dict(
+            case_id=case_id,
+            stage=stage,
+            internal_status="partial",
+            blocking_issues=list(blocking),
+            advisory_issues=list(advisory) + notes,
+            next_actions=next_actions,
+            blocking_details=list(blocking),
+            fix_hints=["确认 --input/--case 路径存在且可读", "case.json 须为合法 UTF-8 JSON"],
+            timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        ),
+    )
+    output = getattr(a, "output", None)
+    strict_omitted = schema.get("additionalProperties") is False and "status" not in obj(
+        schema.get("properties")
+    )
+    if output:
+        base = fallback_base(
+            case_id,
+            "启动保底：输入或契约缺损，详见 partial_diagnostics.json。",
+            list(blocking) + list(advisory),
+        )
+        result = project_to_contract(schema, base, {}, {})
+        set_status(result, schema, partial=True)
+        mkdir(Path(output))
+        write(Path(output) / "result.json", result)
+        write(
+            Path(output) / "final_reply_brief.md",
+            make_brief(
+                case_id,
+                result.get("status") or "partial",
+                strict_omitted_status=strict_omitted,
+                stage=stage,
+                uncertainty=list(blocking) + list(advisory),
+                partial_diag_hint=True,
+            ),
+        )
+    return schema
+
+
+def bootstrap(a):
+    w = mkdir(Path(a.work))
+    root = Path(a.input) if getattr(a, "input", None) else None
+    input_readable = bool(root and root.is_dir() and os.access(root, os.R_OK))
+    top_entries = []
+    if input_readable:
+        try:
+            top_entries = sorted(e.name for e in root.iterdir() if not e.is_symlink())[:40]
+        except OSError:
+            input_readable = False
+    case_path = Path(a.case) if getattr(a, "case", None) else (root / "case.json" if root else None)
+    case = {}
+    case_status = "missing"
+    if case_path is not None and case_path.is_file():
+        try:
+            case = obj(json.loads(case_path.read_text("utf-8-sig")))
+            case_status = "ok"
+        except OSError:
+            case_status = "unreadable"
+        except ValueError:
+            case_status = "invalid_json"
+    elif case_path is not None and case_path.exists():
+        case_status = "unreadable"
+    task = Path(a.task) if getattr(a, "task", None) else (root / "task.md" if root else None)
+    task_status = "missing"
+    if task is not None and task.is_file():
+        task_status = "ok" if os.access(task, os.R_OK) else "unreadable"
+    elif task is not None and task.exists():
+        task_status = "unreadable"
+    blocking = []
+    advisory = []
+    if not input_readable:
+        blocking.append("input directory missing or unreadable")
+    if case_status != "ok":
+        blocking.append("case.json " + case_status)
+    if task_status != "ok":
+        advisory.append("task.md " + task_status)
+    scan = dict(
+        version="2.0",
+        stage="bootstrap",
+        case_id=case.get("case_id") or "unknown",
+        input=str(root) if root else None,
+        case_path=str(case_path) if case_path else None,
+        case_status=case_status,
+        task_status=task_status,
+        input_readable=input_readable,
+        top_entries=top_entries,
+        top_py=[e for e in top_entries if e.endswith(".py")],
+        declared_methods=sorted(declared_methods(case)),
+        declared_tolerances=rows(case.get("tolerance_contract")),
+        blocking_issues=blocking,
+        advisory_issues=advisory,
+        timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    )
+    skeleton_path = getattr(a, "skeleton_out", None) or w / "run_plan_skeleton.json"
+    write(skeleton_path, build_run_plan_skeleton(case, top_py=scan["top_py"]))
+    write_fallback_outputs(a, "bootstrap", blocking, advisory, case, scan)
+    rc = 0 if input_readable and case_status == "ok" else 2
+    TraceLogger(w).log("repro_inventory", stage="bootstrap", status="ok" if rc == 0 else "blocked")
+    bounded_print(
+        dict(
+            stage="bootstrap",
+            case_id=scan["case_id"],
+            case_status=case_status,
+            task_status=task_status,
+            input_readable=input_readable,
+            blocking_issues=blocking,
+            advisory_issues=advisory,
+            skeleton_path=str(skeleton_path),
+            exit_code=rc,
+        ),
+        getattr(a, "max_chars", 3500),
+    )
+    return rc
+
+
+def summary_payload(inv, a, skeleton_path=None):
+    assets = arr(inv.get("assets"))
+    offset = getattr(a, "offset", 0)
+    limit = getattr(a, "limit", 20)
+    max_chars = getattr(a, "max_chars", 3500)
+    sliced, next_offset, has_more, truncated = page_items(assets, offset, limit, max_chars)
+    counts = {}
+    for item in assets:
+        counts[item.get("status")] = counts.get(item.get("status"), 0) + 1
+    return dict(
+        case_id=inv.get("case_id"),
+        total_assets=len(assets),
+        status_counts=counts,
+        missing_count=len(arr(inv.get("missing_declared_items"))),
+        blocking_issues=arr(inv.get("blocking_issues")),
+        advisory_issues=arr(inv.get("advisory_issues")),
+        assets_slice=sliced,
+        offset=offset,
+        limit=limit,
+        next_offset=next_offset,
+        has_more=has_more,
+        item_truncated=truncated,
+        skeleton_path=str(skeleton_path) if skeleton_path else None,
+    )
+
+
 def inventory(a):
+    try:
+        return inventory_scan(a)
+    except Exception as exc:
+        blocking = ["inventory failed: " + (str(exc) or type(exc).__name__)]
+        case = {}
+        case_path = getattr(a, "case", None)
+        if case_path:
+            try:
+                case = obj(load(case_path))
+            except Exception:
+                pass
+        scan = dict(
+            version="2.0",
+            stage="bootstrap",
+            case_id=case.get("case_id") or "unknown",
+            input=str(getattr(a, "input", "")),
+            case_path=str(case_path) if case_path else None,
+            case_status="ok" if case else "missing",
+            task_status="missing",
+            input_readable=False,
+            top_entries=[],
+            declared_methods=sorted(declared_methods(case)),
+            declared_tolerances=rows(case.get("tolerance_contract")),
+            blocking_issues=blocking,
+            advisory_issues=[],
+            timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        )
+        try:
+            write_fallback_outputs(a, "inventory", blocking, case=case, scan=scan)
+        except Exception:
+            pass
+        bounded_print(
+            dict(stage="inventory", blocking_issues=blocking, exit_code=2),
+            getattr(a, "max_chars", 3500),
+        )
+        return 2
+
+
+def inventory_scan(a):
     w = a.work
     root = a.input.resolve()
     if a.case.is_symlink() or not (a.case.stat().st_mode & 0o444):
         raise ValueError("inaccessible case")
     case = obj(load(a.case))
     task = a.task or root / "task.md"
-    early = dict(case_id=case.get("case_id"), status="partial", uncertainty=["Inventory in progress"])
-    write(a.output / "result.json", early)
-    declared = list(facts(case))
-    methods = {
-        s
-        for k, s in declared
-        if re.search(r"\.(methods|candidate_methods|implementations|scripts|solvers|models)\.", k)
-        and s.endswith(".py")
-    }
-    block = []
     notes = []
+    schema = get_contract(case, notes)
+    output = getattr(a, "output", None)
+    early_base = fallback_base(
+        case.get("case_id"), "Inventory in progress", ["Inventory in progress"]
+    )
+    early = project_to_contract(schema, early_base, {}, {})
+    set_status(early, schema, True)
+    if output:
+        write(output / "result.json", early)
+    declared = list(facts(case))
+    methods = declared_methods(case)
+    block = []
     assets = []
     chunks = []
     digest_rows = []
@@ -388,22 +717,75 @@ def inventory(a):
         w / "inventory_digest.md",
         "\n".join(["# Inventory", *digest_rows, dump(boundary), dump(missing), *block, *notes]),
     )
-    early.update(
+    skeleton_path = getattr(a, "skeleton_out", None) or w / "run_plan_skeleton.json"
+    write(
+        skeleton_path,
+        build_run_plan_skeleton(
+            case,
+            assets=assets,
+            data_candidates=[x["path"] for x in assets if x["kind"] == DATA],
+            env_manifests=[x["path"] for x in assets if x["kind"] == "env_or_license_manifest"],
+        ),
+    )
+    early_base.update(
+        summary="Inventory complete; verification pending.",
         inventory_summary=assets,
         missing_declared_items=missing,
         provenance_and_scope_boundary=boundary,
         uncertainty=["Pending verification", *block, *notes],
     )
-    set_status(early, get_contract(case, notes), True)
-    write(a.output / "result.json", early)
+    early = project_to_contract(schema, early_base, {}, {})
+    set_status(early, schema, True)
+    if output:
+        write(output / "result.json", early)
+    write_partial_diagnostics(
+        w,
+        dict(
+            case_id=case.get("case_id") or "unknown",
+            stage="inventory",
+            internal_status="partial",
+            blocking_issues=block,
+            advisory_issues=notes,
+            next_actions=["填充 run_plan_skeleton.json 为 run_plan.json 并执行 param_and_env_auditor.py"],
+            missing_declared_items=missing,
+            timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        ),
+    )
     TraceLogger(w).log("repro_inventory", input_sha256=inv["case_sha256"], sha256=hashfile(w / INV))
-    print(len(assets), "assets", len(missing), "missing", block)
+    bounded_print(summary_payload(inv, a, skeleton_path), getattr(a, "max_chars", 3500))
+    return 0
 
 
 if __name__ == "__main__":
-    p = parser(True)
-    p.add_argument("--input", type=Path, required=True)
+    p = argparse.ArgumentParser()
+    p.add_argument("--work", type=Path, required=True)
+    p.add_argument("--input", type=Path)
+    p.add_argument("--case", type=Path)
     p.add_argument("--task", type=Path)
+    p.add_argument("--output", type=Path)
     p.add_argument("--exclude", nargs="+")
     p.add_argument("--stdlib-only", action="store_true")
-    sys.exit(run_cli(inventory, p.parse_args()))
+    p.add_argument("--bootstrap", action="store_true")
+    p.add_argument("--emit-skeleton", action="store_true")
+    p.add_argument("--skeleton-out", type=Path)
+    p.add_argument("--summary", action="store_true")
+    p.add_argument("--max-chars", type=int, default=3500)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--limit", type=int, default=20)
+
+    def dispatch(a):
+        if a.summary and a.input is None and not a.bootstrap:
+            inv = load(a.work / INV)
+            bounded_print(
+                summary_payload(inv, a, a.work / "run_plan_skeleton.json"), a.max_chars
+            )
+            return 0
+        if a.bootstrap:
+            return bootstrap(a)
+        if a.input is None:
+            raise ValueError("--input required (or use --work --summary reread / --bootstrap)")
+        if a.case is None:
+            a.case = a.input / "case.json"
+        return inventory(a)
+
+    sys.exit(run_cli(dispatch, p.parse_args()))

@@ -4,6 +4,7 @@ import itertools
 import math
 import re
 import sys
+import time
 from pathlib import Path
 
 from common import (
@@ -18,13 +19,16 @@ from common import (
     TAX,
     TraceLogger,
     arr,
+    bounded_print,
     check_schema,
+    has_placeholder,
     hashfile,
     load,
     locate,
     lock_errors,
     number,
     obj,
+    page_items,
     parser,
     quote_in_text,
     readlines,
@@ -33,8 +37,10 @@ from common import (
     signature,
     spec_hash,
     string,
+    strip_guide_keys,
     unique,
     write,
+    write_partial_diagnostics,
 )
 from method_runner import aggregate
 
@@ -139,16 +145,25 @@ def overclaim(text, boundary):
     if isinstance(text, dict):
         return any(
             overclaim(value, boundary) for key, value in text.items()
-            if key not in (MISSING, "forbidden_overclaims")
+            if key not in (
+                MISSING, "forbidden_overclaims", "quotes", "citations", "sources",
+                "paper_quote", "baseline_quote", "declared_quote", "code_quote",
+            )
         )
     if isinstance(text, list):
         return any(overclaim(value, boundary) for value in text)
-    for clause in re.split(r"[，,。；;!\n]|\.(?=\s)|但是|然而|但|\bbut\b", string(text), flags=re.I):
+    for clause in re.split(
+        r"[，,。；;!\n]|(?<!\d)(?<!\bFig)(?<!\bFigs)(?<!\bvs)(?<!\bal)(?<!\bDr)(?<!\bNo)"
+        r"(?<!\be\.g)(?<!\bi\.e)\.(?!\d)(?=\s|$)|但是|然而|但|\bbut\b",
+        string(text),
+        flags=re.I,
+    ):
         if re.search(
             r"未提供|尚未|未验证|未开展|不涉及|并未|不是|不代表|不构成|不等于|并非|不能|未能|无法|未复现|"
-            r"缺少|缺失|没有|禁止|不得|仅限|非原作者|非物理|非全量|需另行获取|待补充|超出范围|"
+            r"缺少|缺失|没有|禁止|不得|仅限|非原作者|非物理|非全量|需另行获取|待补充|超出范围|是否|可能|尚待|仍待|"
             r"\b(?:no|not|never|cannot|missing|without|unavailable|absent|omitted|lacks|"
-            r"limited to|only synthetic|cannot prove|not equivalent)\b",
+            r"limited to|only synthetic|cannot prove|not equivalent|"
+            r"nor|neither|unable|whether|potential|may|might|remain|remains|unclear|unverified)\b|n['’]t\b",
             clause,
             re.I,
         ):
@@ -253,7 +268,11 @@ def check_text_numbers(text, table, errors):
         re.I,
     )
     for clause in re.split(
-        r"[。；;!\n]|\.(?=\s)|但|而|\b(?:but|whereas|while)\b", string(text), flags=re.I
+        r"[。；;!\n]|(?<!\d)(?<!\bFig)(?<!\bFigs)(?<!\bvs)(?<!\bal)(?<!\bDr)(?<!\bNo)"
+        r"(?<!\be\.g)(?<!\bi\.e)\.(?!\d)(?=\s|$)|但|(?<!从而)(?<!进而)(?<!而且)而(?![且])|"
+        r"\b(?:but|whereas|while)\b",
+        string(text),
+        flags=re.I,
     ):
         # A citation applies to its own assertion, never to the next measured value.
         matches = list(pattern.finditer(clause))
@@ -330,6 +349,11 @@ def evaluate(w, payload):
     inv, env, plan, runs = [load(w / k) for k in (INV, ENV, PLAN, RUN)]
     chunks = readlines(w / "chunks.jsonl")
     errors = lock_errors(w)
+    placeholder = has_placeholder(payload)
+    if placeholder:
+        errors.append(f"placeholder text rejected at {placeholder[1]}: {placeholder[2]}")
+    raw_payload = payload
+    payload = strip_guide_keys(payload)
     hashes = dict(
         param_spec_sha256=spec_hash(plan),
         inventory_sha256=hashfile(w / INV),
@@ -377,7 +401,7 @@ def evaluate(w, payload):
             errors.append("boundary overclaim")
     return dict(
         **hashes,
-        payload_sha256=signature(payload),
+        payload_sha256=signature(raw_payload),
         comparisons=table,
         method_a_vs_method_b_diff=cross,
         reproducibility_verdict=dict(
@@ -403,17 +427,52 @@ def main(a):
         w / "verified_verification_snippet.md",
         "\n".join(claim_line(c) for c in audit["claims"]) if not errors else "Pending verification",
     )
+    if errors:
+        write_partial_diagnostics(
+            w,
+            dict(
+                case_id=load(w / INV).get("case_id") or "unknown",
+                stage="diff_audit",
+                internal_status="partial",
+                blocking_issues=errors,
+                advisory_issues=[],
+                next_actions=["核对引句、归因证据与实测值后重跑 diff_and_attribution.py"],
+                blocking_details=errors,
+                fix_hints=["占位符须替换为核实值", "失败运行不得填零或借用数字", "不得修改基线以求通过"],
+                timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            ),
+        )
     TraceLogger(w).log(
         "diff_and_attribution",
         input_sha256=hashfile(a.payload),
         sha256=hashfile(w / DIFF),
         status="blocked" if errors else "ok",
     )
-    print(errors or audit["reproducibility_verdict"])
+    details, next_offset, has_more, _ = page_items(
+        errors, getattr(a, "offset", 0), getattr(a, "limit", 20), getattr(a, "max_chars", 3500)
+    )
+    bounded_print(
+        dict(
+            status="blocked" if errors else "ok",
+            reproducibility_verdict=audit["reproducibility_verdict"],
+            comparisons_count=len(audit["comparisons"]),
+            blocking_count=len(errors),
+            blocking_details=details,
+            offset=getattr(a, "offset", 0),
+            next_offset=next_offset,
+            has_more=has_more,
+        ),
+        getattr(a, "max_chars", 3500),
+    )
     return 2 if errors else 0
 
 
 if __name__ == "__main__":
     p = parser()
     p.add_argument("--payload", type=Path, required=True)
+    p.add_argument("--summary", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--max-chars", type=int, default=3500)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--limit", type=int, default=20)
     sys.exit(run_cli(main, p.parse_args()))

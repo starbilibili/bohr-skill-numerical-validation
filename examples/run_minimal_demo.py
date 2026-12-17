@@ -43,27 +43,43 @@ def demo(base, stdlib):
     assert result["reproducibility_verdict"]["overall_verdict"] == "partially_reproducible"
     assert [x["status"] for x in result["metric_comparisons"]] == ["pass", "fail_exceeds_tolerance"]
     assert result["method_runs"][1]["self_reported_vs_recomputed_mismatch"]
-    print(
-        "fingerprint",
-        signature(
-            [
-                result[k]
-                for k in (
-                    "metric_comparisons",
-                    "aggregates",
-                    "reproducibility_verdict",
-                    "attributions",
-                    "param_alignment",
-                )
-            ]
-        ),
+    core = signature(
+        [
+            result[k]
+            for k in (
+                "metric_comparisons",
+                "aggregates",
+                "reproducibility_verdict",
+                "attributions",
+                "param_alignment",
+            )
+        ]
     )
+    gates = load(base / "work/gate_report.json")["gates"]
+    passed = sum(1 for v in gates.values() if not v)
+    rows = [
+        ("案例", str(result["case_id"])),
+        ("发布状态", str(result["status"])),
+        ("M1 中心差分", "MAE=0.0 (abs_tol=0.01) -> pass"),
+        ("M2 前向差分", "MAE=0.25 (abs_tol=0.01) -> fail_exceeds_tolerance"),
+        ("自报失真", "M2 self_reported=0.0 vs recomputed=0.25 已捕获"),
+        ("总体判定", str(result["reproducibility_verdict"]["overall_verdict"])),
+        ("归因", str(len(result["attributions"])) + " 条 (P02 + 源码行号双证据)"),
+        ("门禁", f"{passed}/8 gates"),
+        ("输出目录", str(base / "output")),
+    ]
+    width = max(len(k) for k, _ in rows)
+    print("+" + "-" * 62 + "+")
+    for key, value in rows:
+        print("| " + key.ljust(width) + " | " + value)
+    print("+" + "-" * 62 + "+")
+    print("core_sha256", core)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--stdlib-only", action="store_true")
-    p.add_argument("--dest", type=Path)
+    p.add_argument("--keep-out", "--dest", dest="dest", type=Path)
     a = p.parse_args()
     if a.dest:
         dest = a.dest.resolve()
