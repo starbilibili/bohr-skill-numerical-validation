@@ -1252,9 +1252,10 @@ def contract(raw, notes=None):
                         if name in raw:
                             wrapped[name] = {**obj(raw[name]), **obj(wrapped.get(name))}
                 inner = contract(wrapped, notes)
-                for k in ("required", "additionalProperties"):
-                    if k in raw:
-                        inner[k] = raw[k]
+                if "required" in raw:
+                    inner["required"] = unique(seq(inner.get("required")) + seq(raw["required"]))
+                if "additionalProperties" in raw:
+                    inner["additionalProperties"] = raw["additionalProperties"]
                 return inner
         if "text_spec" in raw:
             return contract(str(raw["text_spec"]), notes)
@@ -1290,6 +1291,10 @@ def contract(raw, notes=None):
     if "required_fields" in raw:
         required += list(props)
     forced_type = "object"
+    raw_types = raw.get("type")
+    raw_types = raw_types if isinstance(raw_types, list) else [raw_types]
+    if "null" in raw_types:
+        forced_type = ["object", "null"]
     for op in ("anyOf", "oneOf"):
         if op in raw and any(
             isinstance(b, dict) and b.get("type") == "null" for b in seq(raw[op])
@@ -1429,31 +1434,43 @@ PLACEHOLDER_INLINE = re.compile(
 PLACEHOLDER_RE = PLACEHOLDER_INLINE
 
 
-def placeholder_hit(text):
+VALUE_FIELD_KEYS = {
+    "actual_run_value", "code_default_value", "paper_value",
+    "baseline_value", "measured_value", "value",
+}
+
+
+def placeholder_hit(text, value_field=False):
     if not isinstance(text, str) or not text.strip():
         return None
     full = PLACEHOLDER_FULL.match(text)
     if full:
-        return text.strip()[:80]
+        hit = text.strip()[:80]
+        if value_field and hit.lower() == "none":
+            return None
+        return hit
     inline = PLACEHOLDER_INLINE.search(text)
     return inline.group(0)[:80] if inline else None
 
 
-def has_placeholder(value, skip_underscore=True, path="$"):
+def has_placeholder(value, skip_underscore=True, path="$", value_field=False):
     if isinstance(value, str):
-        hit = placeholder_hit(value)
+        hit = placeholder_hit(value, value_field)
         return (True, path, hit) if hit else None
     if isinstance(value, dict):
         for k, v in value.items():
             if skip_underscore and isinstance(k, str) and k.startswith("_"):
                 continue
-            hit = has_placeholder(v, skip_underscore, path + "." + str(k))
+            hit = has_placeholder(
+                v, skip_underscore, path + "." + str(k),
+                isinstance(k, str) and k in VALUE_FIELD_KEYS,
+            )
             if hit:
                 return hit
         return None
     if isinstance(value, list):
         for i, v in enumerate(value):
-            hit = has_placeholder(v, skip_underscore, path + "[" + str(i) + "]")
+            hit = has_placeholder(v, skip_underscore, path + "[" + str(i) + "]", value_field)
             if hit:
                 return hit
     return None
@@ -1539,7 +1556,7 @@ def bounded_json(data, max_chars=3500, trim_list_keys=()):
         if len(fallback) <= max_chars:
             return fallback
         if not summary:
-            return compact_json({"truncated": True})[:max_chars] if max_chars >= 17 else "{}"
+            return compact_json({"truncated": True})[:max_chars] if max_chars >= 18 else "{}"
         summary = summary[: max(0, len(summary) - max(16, len(fallback) - max_chars))]
 
 
@@ -1673,6 +1690,52 @@ def fit_line(text, cap):
     return cut[: cap - 1] + "…"
 
 
+BRIEF_BOUNDARY_RE = re.compile(
+    r"原作者|原作复现|物理(?:实|试)验|PMLB|original.author|author.s (?:code|repo)"
+    r"|physical (?:test|experiment)|(?:full|entire)\s*PMLB",
+    re.I,
+)
+BRIEF_NEGATION_RE = re.compile(
+    r"未提供|尚未|未验证|未开展|不涉及|并未|不是|不代表|不构成|不等于|并非|不能|未能|无法|未复现|"
+    r"缺少|缺失|没有|禁止|不得|仅限|非原作者|非物理|非全量|需另行获取|待补充|超出范围|是否|可能|尚待|仍待|"
+    r"\b(?:no|not|never|cannot|missing|without|unavailable|absent|omitted|lacks|"
+    r"limited to|only synthetic|cannot prove|not equivalent|"
+    r"nor|neither|unable|whether|potential|may|might|remain|remains|unclear|unverified)\b|n['’]t\b",
+    re.I,
+)
+BRIEF_CLAUSE_SPLIT = re.compile(
+    r"[，,。；;!\n]|(?<!\d)(?<!\bFig)(?<!\bFigs)(?<!\bvs)(?<!\bal)(?<!\bDr)(?<!\bNo)"
+    r"(?<!\be\.g)(?<!\bi\.e)\.(?!\d)(?=\s|$)|但是|然而|但|\bbut\b",
+    re.I,
+)
+
+
+def brief_clause_unsafe(text):
+    return any(
+        BRIEF_BOUNDARY_RE.search(clause) and not BRIEF_NEGATION_RE.search(clause)
+        for clause in BRIEF_CLAUSE_SPLIT.split(str(text))
+    )
+
+
+def safe_excerpt(text, cap):
+    """Truncate by whole clauses so a negation tail is never severed from its claim."""
+    text = str(text)
+    if len(text) <= cap:
+        return text
+    clauses = re.findall(r"[^，,。；;!\n]+[，,。；;!\n]?", text)
+    kept = ""
+    for clause in clauses:
+        if len(kept) + len(clause) > cap - 1:
+            break
+        kept += clause
+    if kept:
+        return kept + "…"
+    tail = "…" + text[-(cap - 1):]
+    if brief_clause_unsafe(tail):
+        return "摘要过长已省略(见报告)"
+    return tail
+
+
 def make_brief(
     case_id,
     publish_status,
@@ -1746,7 +1809,7 @@ def make_brief(
     for text in candidates:
         if not text or text.startswith("ignored "):
             continue
-        line = fit_line(text, 160)
+        line = safe_excerpt(text, 160)
         if len(line) + 1 <= budget:
             elastic.append(line)
             budget -= len(line) + 1
@@ -1765,7 +1828,7 @@ def make_brief(
         if len(current) <= 24:
             shrinkable.remove((seq_ref, idx))
             continue
-        seq_ref[idx] = fit_line(current, max(24, len(current) - (len(brief) - 1100) - 1))
+        seq_ref[idx] = safe_excerpt(current, max(24, len(current) - (len(brief) - 1100) - 1))
         brief = "\n".join(header + grading + middle + elastic + footer)
     return brief
 
@@ -1884,9 +1947,14 @@ def lock_errors(w):
     l = load(w / LOCK)
     h = l["param_spec_sha256"]
     errors = []
-    for f in (w / PLAN, Path(l["plan_path"])):
-        if spec_hash(load(f)) != h:
-            errors.append("param_spec_sha256 drift " + str(f))
+    if spec_hash(load(w / PLAN)) != h:
+        errors.append("param_spec_sha256 drift " + str(w / PLAN))
+    source = Path(l["plan_path"])
+    if "source_plan_sha256" in l:
+        if hashfile(source) != l["source_plan_sha256"]:
+            errors.append("param_spec_sha256 drift " + str(source))
+    elif spec_hash(load(source)) != h:
+        errors.append("param_spec_sha256 drift " + str(source))
     if hashfile(w / ENV) != l["param_env_sha256"] or hashfile(w / INV) != l["inventory_sha256"]:
         errors.append("inventory or environment drift")
     if hashfile(w / "chunks.jsonl") != load(w / INV)["chunks_sha256"]:

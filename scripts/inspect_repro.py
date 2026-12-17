@@ -11,6 +11,7 @@ from common import (
     arr,
     bounded_json,
     compact_json,
+    decode_text,
     hashfile,
     load,
     logical_parts,
@@ -58,7 +59,7 @@ def inspect(a):
     found = []
     if a.input_doc:
         path = Path(inv["case_path" if a.input_doc == "case" else "task_path"])
-        text = path.read_text("utf-8-sig")
+        text = decode_text(path.read_bytes())[0]
         found = [
             dict(doc=a.input_doc, path=str(path), line=i + 1, text=part)
             for i, part in enumerate(logical_parts(text, FRAGMENT_WIDTH))

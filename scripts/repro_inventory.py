@@ -99,6 +99,12 @@ def defaults(text):
     def add(name, n, kind):
         if not n:
             return
+        if isinstance(n, ast.Call) and ast.unparse(n.func).split(".")[-1] in (
+            "ArgumentParser", "parse_args", "parse_known_args",
+        ):
+            return
+        if isinstance(n, ast.Attribute) and ast.unparse(n).split(".")[0] == "args":
+            return
         try:
             val = arithmetic(n) if isinstance(n, (ast.BinOp, ast.UnaryOp)) else ast.literal_eval(n)
             dump(val)
@@ -331,9 +337,15 @@ def build_run_plan_skeleton(case, assets=(), top_py=(), data_candidates=(), env_
                 recompute_spec=None,
             )
         )
-        for d in arr(asset.get("defaults")):
+        defs = arr(asset.get("defaults"))
+        preferred = {
+            d["name"] for d in defs if d.get("kind") in ("cli", "signature", "dict", "seed")
+        }
+        for d in defs:
             key = (d["name"], mid)
             if key in seen:
+                continue
+            if d["name"] in preferred and d.get("kind") not in ("cli", "signature", "dict", "seed"):
                 continue
             seen.add(key)
             parameters.append(

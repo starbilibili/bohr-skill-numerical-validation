@@ -342,6 +342,7 @@ def audit(a):
                 inventory_sha256=hashfile(w / INV),
                 param_env_sha256=hashfile(w / ENV),
                 plan_path=str(a.plan.resolve()),
+                source_plan_sha256=hashfile(a.plan),
             ),
         )
     if err:

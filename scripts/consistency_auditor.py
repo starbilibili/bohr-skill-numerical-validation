@@ -222,10 +222,10 @@ def main(a):
     result = {}
     inv = {}
     try:
-        c = load(w / "candidate.json")
-        result = obj(c["result"])
         schema = get_contract(load(a.case), [])
         inv = load(w / INV)
+        c = load(w / "candidate.json")
+        result = obj(c["result"])
         check(a, c, schema, checks)
     except Exception as e:
         checks["8"] = [type(e).__name__ + " " + str(e)]

@@ -495,6 +495,7 @@ def aggregate(runs):
             vals = [r["metrics"][k] for r in rr if k in (r.get("metrics") or {})]
             if not vals:
                 continue
+            producers = [r for r in rr if k in (r.get("metrics") or {})]
             stat = dict(
                 mean=statistics.fmean(vals),
                 std=statistics.pstdev(vals),
@@ -502,7 +503,7 @@ def aggregate(runs):
                 max=max(vals),
                 n=len(vals),
                 source="recomputed"
-                if all(k in (r.get("recomputed_metrics") or {}) for r in rr)
+                if all(k in (r.get("recomputed_metrics") or {}) for r in producers)
                 else "self_reported",
             )
             if len(vals) < len(rr):
