@@ -15,6 +15,7 @@ from common import (
     BODY_HEADING,
     INV,
     ROOT,
+    TAX,
     TraceLogger,
     arr,
     bounded_print,
@@ -29,6 +30,8 @@ from common import (
     load,
     make_brief,
     mkdir,
+    md_bullets,
+    md_table,
     obj,
     page_items,
     parse_structured_doc,
@@ -36,6 +39,7 @@ from common import (
     rows,
     run_cli,
     set_status,
+    truncate_text_bounded,
     unique,
     write,
     write_partial_diagnostics,
@@ -96,7 +100,7 @@ def defaults(text):
     constants = {}
     source_lines = text.splitlines()
 
-    def add(name, n, kind):
+    def add(name, n, kind, cli_flag=None):
         if not n:
             return
         if isinstance(n, ast.Call) and ast.unparse(n.func).split(".")[-1] in (
@@ -115,7 +119,10 @@ def defaults(text):
             if 0 < n.lineno <= len(source_lines)
             else ""
         )
-        result.append(dict(name=name, value=val, line=n.lineno, kind=kind, code_quote=quote))
+        item = dict(name=name, value=val, line=n.lineno, kind=kind, code_quote=quote)
+        if cli_flag:
+            item["cli_flag"] = cli_flag
+        result.append(item)
         if kind == "constant":
             constants[name] = val
 
@@ -153,8 +160,13 @@ def defaults(text):
                 entries.append(dict(cli=flag, line=n.lineno))
                 for kw in n.keywords:
                     if kw.arg == "default":
-                        add(str(flag).lstrip("-").replace("-", "_"), kw.value, "cli")
-    return dict(defaults=result, entrypoints=entries)
+                        add(str(flag).lstrip("-").replace("-", "_"), kw.value, "cli", cli_flag=str(flag))
+    csv_hits = re.findall(
+        r"""open\(\s*['\"]([^'\"]+\.csv)['\"]\s*,\s*['\"]w|\.to_csv\(\s*['\"]([^'\"]+\.csv)['\"]""",
+        text,
+    )
+    out_csvs = [a or b for a, b in csv_hits if (a or b) and ".." not in (a or b) and not (a or b).startswith("/")]
+    return dict(defaults=result, entrypoints=entries, output_csvs=unique(out_csvs))
 
 
 def chunks_for(rel, kind, pages):
@@ -237,9 +249,10 @@ def scan(root, exclude, block, notes):
         dirs.sort()
 
 
-def boundaries(source, assets):
+def boundaries(source, assets, case_missing=()):
     present = {a["path"] for a in assets}
     missing = {}
+    lowered = set()
     synth = False
     for anchor, s in source:
         synth |= bool(re.search(r"synthetic|合成", s, re.I))
@@ -260,8 +273,10 @@ def boundaries(source, assets):
                     hit in present
                     or hit in ("case.json", "result.json", "task.md", "tool_trace.json")
                     or any(x.endswith("/" + hit) for x in present)
+                    or hit.lower() in lowered
                 ):
                     continue
+                lowered.add(hit.lower())
                 missing.setdefault(
                     hit,
                     dict(
@@ -274,6 +289,29 @@ def boundaries(source, assets):
                         impact_on_reproducibility="Unverified original asset. Limit inference to supplied inputs.",
                     ),
                 )
+    for item in case_missing if isinstance(case_missing, (list, tuple)) else [case_missing]:
+        name = str(item).strip()
+        if not name or name.lower() in lowered or name in present:
+            continue
+        lowered.add(name.lower())
+        kind = (
+            "repository" if re.search(r"repo|仓库|github|gitlab|原作者代码|author.*code", name, re.I)
+            else "evaluation" if re.search(r"eval|评[价测]|proprietary", name, re.I)
+            else "dataset" if re.search(r"data|数据|benchmark|PMLB|experiment", name, re.I)
+            else "asset"
+        )
+        missing.setdefault(
+            name,
+            dict(
+                item_id=f"D{len(missing) + 1:02}",
+                item_type=kind,
+                name_or_ref=name,
+                declared_in_anchor="case.json:missing",
+                declared_quote=name,
+                status="missing_in_input",
+                impact_on_reproducibility="Unverified original asset. Limit inference to supplied inputs.",
+            ),
+        )
     boundary = dict(
         provenance_class="synthetic_package_trial" if synth else "partial_repo_plus_paper",
         is_original_author_code=False,
@@ -319,25 +357,82 @@ def build_run_plan_skeleton(case, assets=(), top_py=(), data_candidates=(), env_
     methods = []
     parameters = []
     seen = set()
+    data_list = list(data_candidates)
+    data_assets_map = {a["path"]: a for a in assets if a.get("kind") == DATA}
+    def _rank_data(path):
+        a = data_assets_map.get(path, {})
+        prev = " ".join(arr(a.get("preview"))).lower()
+        is_base = bool(re.search(r"baseline", path, re.I) or "metric,baseline" in prev)
+        has_truth = "truth" in prev or bool(re.search(r"grid|valid|sample|eval", path, re.I))
+        return (is_base, not has_truth, path)
+    ranked_data = sorted(data_list, key=_rank_data)
+    first_data = ranked_data[0] if ranked_data else None
+    truth_candidates = [
+        p for p in ranked_data
+        if any("truth" in str(ln).lower() for ln in arr(data_assets_map.get(p, {}).get("preview")))
+    ]
+    tol_metrics = [t.get("metric_id") for t in rows(case.get("tolerance_contract")) if t.get("metric_id") in TAX["metrics"]]
+    path_like = re.compile(r"grid|data|input|path|file|csv|dataset|truth", re.I)
     for i, asset in enumerate(method_assets, 1):
         mid = f"M{i}"
         entries = arr(asset.get("entrypoints"))
         funcs = [e["function"] for e in entries if "function" in e]
+        cli_entries = [e for e in entries if "cli" in e]
+        defs = arr(asset.get("defaults"))
+        cli_mode = bool(cli_entries)
+        inputs = []
+        args = []
+        kwargs = {}
+        extractors = []
+        if cli_mode:
+            defaulted_flags = {d.get("cli_flag") for d in defs if d.get("kind") == "cli"}
+            for e in cli_entries:
+                flag = str(e.get("cli"))
+                if flag in defaulted_flags:
+                    continue
+                if path_like.search(flag) and first_data:
+                    args += [flag, "{input}/" + first_data]
+                    inputs.append(first_data)
+            for d in defs:
+                if d.get("kind") == "cli" and d.get("cli_flag"):
+                    args += [str(d["cli_flag"]), "{param:" + d["name"] + "}"]
+            extractors = [dict(path="stdout")]
+        elif funcs:
+            entry = next((e for e in entries if e.get("function") == funcs[0]), {})
+            sig_defaults = {d["name"] for d in defs if d.get("kind") == "signature"}
+            for tok in str(entry.get("signature", "")).split(","):
+                name = tok.split("=")[0].strip().lstrip("*")
+                if not name.isidentifier() or name in ("self", "cls", "args", "kwargs"):
+                    continue
+                if path_like.search(name) and first_data:
+                    kwargs[name] = "{input}/" + first_data
+                    inputs.append(first_data)
+                elif name in sig_defaults:
+                    kwargs[name] = "{param:" + name + "}"
         methods.append(
             dict(
                 method_id=mid,
                 asset_id=asset["asset_id"],
-                runner_mode="cli_script" if any("cli" in e for e in entries) else "python_callable",
+                runner_mode="cli_script" if cli_mode else "python_callable",
                 entrypoint=funcs[0] if funcs else None,
-                args=[],
-                kwargs={},
-                inputs=[],
+                args=args,
+                kwargs=kwargs,
+                inputs=unique(inputs),
                 seeds=[42],
-                output_extractors=[],
-                recompute_spec=None,
+                output_extractors=extractors,
+                recompute_spec=(
+                    dict(
+                        path=("callable_output.json" if not cli_mode else arr(asset.get("output_csvs"))[0]),
+                        prediction="pred",
+                        truth_path=truth_candidates[0],
+                        truth="truth",
+                        metrics={k: k for k in tol_metrics},
+                    )
+                    if (truth_candidates and tol_metrics and (not cli_mode or arr(asset.get("output_csvs"))))
+                    else None
+                ),
             )
         )
-        defs = arr(asset.get("defaults"))
         preferred = {
             d["name"] for d in defs if d.get("kind") in ("cli", "signature", "dict", "seed")
         }
@@ -356,6 +451,7 @@ def build_run_plan_skeleton(case, assets=(), top_py=(), data_candidates=(), env_
                     code_default_value=d.get("value"),
                     code_anchor=f"{asset['path']}:{d.get('line')}",
                     code_quote=d.get("code_quote", ""),
+                    **({"cli_flag": d["cli_flag"]} if d.get("cli_flag") else {}),
                     paper_value=None,
                     paper_anchor="",
                     paper_quote="",
@@ -375,7 +471,7 @@ def build_run_plan_skeleton(case, assets=(), top_py=(), data_candidates=(), env_
             baseline_quote="",
             unit="",
             comparison_rule="",
-            tol_source="",
+            tol_source=("case_specification" if ("abs_tol" in t or "rel_tol" in t) else ""),
         )
         for k in ("abs_tol", "rel_tol", "target_methods", "unit", "comparison_rule"):
             if k in t:
@@ -401,6 +497,110 @@ def build_run_plan_skeleton(case, assets=(), top_py=(), data_candidates=(), env_
             notice="骨架只读参考：_ 前缀键不参与锁校验；裁决与引句字段须核对原文后填写；严禁 TODO/TBD/占位符；未填可选空参数槽会被安全跳过并记 advisory。",
         ),
     )
+
+
+def build_skeleton_hints(case, assets, chunks, skeleton):
+    paper_candidates = [
+        dict(anchor=c["anchor"], path=c["path"], line=c["line"], page=c.get("page"), text=c["text"])
+        for c in chunks
+        if c["kind"] in (PAPER, "task") and not c["in_references"]
+    ][:60]
+    code_defaults = [
+        dict(
+            asset_id=a["asset_id"], path=a["path"],
+            **{k: d.get(k) for k in ("name", "value", "line", "kind", "code_quote", "cli_flag") if d.get(k) is not None},
+        )
+        for a in assets if a.get("kind") == METHOD
+        for d in arr(a.get("defaults"))
+    ]
+    declared_env_candidates = {}
+    for c in chunks:
+        if "requirements" not in Path(str(c.get("path", ""))).name:
+            continue
+        hit = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*(?:==|>=|<=|~=|>|<)\s*([\w.*+!-]+)", c["text"])
+        if hit:
+            declared_env_candidates[hit.group(1)] = hit.group(2)
+    data_assets = [a for a in assets if a.get("kind") == DATA]
+    truth_candidates = [
+        a["path"] for a in data_assets
+        if any("truth" in str(line) for line in arr(a.get("preview")))
+    ]
+    metrics = [t.get("metric_id") for t in rows(obj(case).get("tolerance_contract")) if t.get("metric_id")]
+    method_call_hints = []
+    for m in rows(skeleton.get("methods")):
+        hint = dict(m)
+        hint["output_extractors"] = m.get("output_extractors") or [dict(path="stdout")]
+        if truth_candidates and metrics:
+            hint["recompute_spec_suggestion"] = dict(
+                path="callable_output.json" if m.get("runner_mode") == "python_callable" else "<产物相对路径>",
+                prediction="pred",
+                truth_path=truth_candidates[0],
+                truth="truth",
+                metrics={k: k for k in metrics},
+            )
+        method_call_hints.append(hint)
+    guide = obj(skeleton.get("_guide"))
+    return dict(
+        paper_candidates=paper_candidates,
+        code_defaults=code_defaults,
+        declared_env_candidates=declared_env_candidates,
+        method_call_hints=method_call_hints,
+        tolerance_hints=dict(
+            declared=rows(obj(case).get("tolerance_contract")),
+            data_candidates=guide.get("data_candidates", []),
+            env_manifests=guide.get("env_manifests", []),
+            notice="基线引句必须来自非参考区原文；参考文献与示例数字不得充当基线。",
+        ),
+        method_line_refs=[
+            f"{c['path']}:{c['line']}"
+            for c in chunks if c["kind"] == METHOD and re.search(r"def |add_argument|return |\*\*|/|mae", c["text"])
+        ][:20],
+        valid_enums=dict(
+            source_classification=guide.get("source_classification", []),
+            conflict_status=guide.get("conflict_status", []),
+            comparison_rule=guide.get("comparison_rule", []),
+            tol_source=["explicit_in_paper", "case_specification", "pre_registered_protocol"],
+            recompute_metrics=TAX["metrics"],
+            claim_categories=TAX["claims"],
+            attribution_categories=TAX["categories"],
+            verdicts=unique(list(TAX["rules"].values())),
+            claim_kind=["fact", "inference", "unknown"],
+            claim_strength=["low", "moderate", "high"],
+        ),
+        rules_summary=dict(
+            plan_rule="If paper declares param, use explicit_in_paper + exact paper_quote; if actual_run_value!=paper_value set conflict_status=paper_vs_code_conflict_tested + override_rationale. Use inferred_from_code ONLY when paper_quote==''.",
+            attribution_rule="implementation_detail_diff evidence_refs MUST use path:line (e.g. methods/m.py:15, NO :p1:l); covers MUST include all non-pass, M1~M2:<metric>, and <mid>:<metric>:mismatch.",
+            citation_rule="claims[*].citations MUST use exact chunk anchor (path:p1:lN) + verbatim line text, or runs:<mid>:<metric> with quote=str(mean).",
+            draft_rule="Write $W/draft.md (never $O/draft.md) and replace all {{...}} placeholders.",
+        ),
+    )
+
+
+def write_draft_scaffold(w, inv, skeleton):
+    boundary = obj(inv.get("provenance_and_scope_boundary"))
+    lines = [
+        "# 验算草稿脚手架",
+        "",
+        "## 范围与来源",
+        "- 案例: " + str(inv.get("case_id")),
+        "- 边界类别: " + str(boundary.get("provenance_class")),
+        "- 缺失声明资产: " + str(len(arr(inv.get("missing_declared_items")))) + " 项",
+        "",
+        "## 参数与容差",
+        *[
+            "- " + str(p.get("param_id")) + " " + str(p.get("name"))
+            + " 代码默认=" + str(p.get("code_default_value")) + " 锚点=" + str(p.get("code_anchor"))
+            for p in rows(skeleton.get("parameters"))[:12]
+        ],
+        "",
+        "## 待补结论",
+        "- 总体结论: {{OVERALL_VERDICT}}",
+        "- 方法结论: {{METHOD_VERDICTS}}",
+        "- 不确定性: {{UNCERTAINTY}}",
+        "",
+        "改写本脚手架为 draft.md（< 3000 tokens），补充许可证、数据版本、复跑条件与异常。",
+    ]
+    write(w / "draft_scaffold.md", "\n".join(lines) + "\n")
 
 
 def write_fallback_outputs(a, stage, blocking, advisory=(), case=None, scan=None):
@@ -665,11 +865,13 @@ def inventory_scan(a):
                     if p.suffix.lower() == ".pdf"
                     else parse_structured_doc(p, p.read_bytes())
                 )
+                empty_pgs = [pg for pg, ls in arr(d.get("pages")) if not any(str(s).strip() for s in ls)]
                 item.update(
                     status=d["status"],
                     encoding=d["extractor"],
                     metadata=d["metadata"],
                     issues=d["issues"],
+                    empty_pages=empty_pgs,
                 )
                 if kind == METHOD:
                     item.update(defaults(decode_text(p.read_bytes())[0]))
@@ -684,26 +886,33 @@ def inventory_scan(a):
             item.update(status="unreadable", error=str(e))
             block.append(rel + " " + str(e))
         digest_rows.append(
-            "- "
-            + item["asset_id"]
-            + " "
-            + kind
-            + " "
-            + json.dumps(
-                {
-                    k: v
-                    for k, v in item.items()
-                    if k in ("preview", "defaults", "entrypoints", "status", "metadata")
-                },
-                ensure_ascii=False,
-            )[:1500]
+            [
+                item["asset_id"],
+                kind,
+                item["status"],
+                len(arr(item.get("defaults"))),
+                len(arr(item.get("entrypoints"))),
+            ]
         )
     source = [
         (c["anchor"], c["text"])
         for c in chunks
         if not c["in_references"] and c["kind"] in (PAPER, "case", "task")
     ]
-    missing, boundary = boundaries(source, assets)
+    missing, boundary = boundaries(source, assets, case.get("missing") or ())
+    for a_item in assets:
+        ep = arr(a_item.get("empty_pages"))
+        if a_item.get("status") == "unextractable_scan_layer" or ep:
+            pages_desc = ",".join(map(str, ep[:12])) if ep else "all"
+            missing.append(dict(
+                item_id=f"D{len(missing) + 1:02}",
+                item_type="scanned_pages",
+                name_or_ref=f"{a_item['path']} pages [{pages_desc}] (ocr_required)",
+                declared_in_anchor=f"{a_item['path']}:p{ep[0] if ep else 1}",
+                declared_quote="unextractable scan layer or empty PDF pages",
+                status="ocr_required",
+                impact_on_reproducibility="Unreadable scanned/empty PDF pages; limit comparison to extractable pages.",
+            ))
     for rel in sorted(methods - {a["path"] for a in assets}):
         block.append("missing candidate " + rel)
     write(w / "chunks.jsonl", lines(chunks))
@@ -725,20 +934,35 @@ def inventory_scan(a):
         advisory_issues=notes,
     )
     write(w / INV, inv)
-    write(
-        w / "inventory_digest.md",
-        "\n".join(["# Inventory", *digest_rows, dump(boundary), dump(missing), *block, *notes]),
-    )
-    skeleton_path = getattr(a, "skeleton_out", None) or w / "run_plan_skeleton.json"
-    write(
-        skeleton_path,
-        build_run_plan_skeleton(
-            case,
-            assets=assets,
-            data_candidates=[x["path"] for x in assets if x["kind"] == DATA],
-            env_manifests=[x["path"] for x in assets if x["kind"] == "env_or_license_manifest"],
+    digest_parts = [
+        "# Inventory",
+        md_table(["asset_id", "kind", "status", "defaults", "entrypoints"], digest_rows),
+        "## 边界",
+        md_bullets(
+            [f"{k}: {v}" for k, v in boundary.items() if k != "forbidden_overclaims"]
+            + ["forbidden_overclaims: " + ", ".join(boundary["forbidden_overclaims"])]
         ),
+        "## 缺失声明资产",
+        md_table(
+            ["item_id", "item_type", "name_or_ref", "declared_in_anchor"],
+            [[x[k] for k in ("item_id", "item_type", "name_or_ref", "declared_in_anchor")] for x in missing],
+        ),
+    ]
+    if block:
+        digest_parts += ["## 阻断", md_bullets(block)]
+    if notes:
+        digest_parts += ["## 提示", md_bullets(notes)]
+    write(w / "inventory_digest.md", truncate_text_bounded("\n\n".join(digest_parts), 3200))
+    skeleton_path = getattr(a, "skeleton_out", None) or w / "run_plan_skeleton.json"
+    skeleton = build_run_plan_skeleton(
+        case,
+        assets=assets,
+        data_candidates=[x["path"] for x in assets if x["kind"] == DATA],
+        env_manifests=[x["path"] for x in assets if x["kind"] == "env_or_license_manifest"],
     )
+    write(skeleton_path, skeleton)
+    write(w / "skeleton_hints.json", build_skeleton_hints(case, assets, chunks, skeleton))
+    write_draft_scaffold(w, inv, skeleton)
     early_base.update(
         summary="Inventory complete; verification pending.",
         inventory_summary=assets,

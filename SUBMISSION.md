@@ -17,12 +17,16 @@ M2 自报 0.0 与独立复算 0.25 的 self_reported_vs_recomputed_mismatch 被�
 总体 partially_reproducible，8/8 gates，末行输出 core_sha256 指纹。
 自检默认与 -S --stdlib-only 双模式实跑，核心指纹逐位一致才判 PASS。
 
-六步骨架驱动流水线（SKILL.md 每段命令独立自举，无跨回合状态）：
-1. --bootstrap 启动保底：输入缺失/损坏也先落盘骨架、契约合法 partial 结果与诊断，再退 2 交接。
-2. 盘点后复制 run_plan_skeleton.json 填表：AST 预填真实默认值与源码锚点，未填可选空槽安全跳过，TODO/TBD/占位符高精度拦截（不误伤西语 todo 与临床占位性病变）。
-3. 沙箱运行：bwrap 优先，不可用时诚实降级 subprocess_isolated；多种子部分失败仍保留成功种子指标。
-4. 独立复算与事前容差对比、六类归因证据绑定；5. 封闭契约投影编译六份产物；6. 八项只读门禁签发。
-全链路输出 bounded_json <= 3500 字符、单调翻页不死循环不跳页；final_reply_brief.md <= 1100 字符优先保结论分级、门禁与产物清单。
+单入口 runner.py 状态机（bootstrap/inventory/inspect/plan/execute/reconcile/compile/audit/status/run-auto 十子命令，
+state.json 持久化，--resume-from 断点续跑、--rollback-to 回退）；SKILL.md <= 7000 B，每块首行自举，无跨回合状态：
+1. bootstrap 保底：输入缺失/损坏也先落盘契约合法 partial 结果、简报与诊断，再退 2 交接。
+2. 盘点一次产出 run_plan_skeleton.json + skeleton_hints.json + draft_scaffold.md：论文候选引句（行号/页码）、AST 默认值与源码锚点、
+   非标准 cli_flag、方法调用建议与合法枚举；复制骨架填裁决与引句字段，TODO/TBD/占位符高精度拦截（不误伤西语 todo 与临床占位性病变）。
+3. 沙箱运行：bwrap 探针失败/超时自动降级 subprocess_isolated；多种子部分失败仍保留成功种子指标。
+4. 独立复算与事前容差对比、六类归因证据绑定；核验骨架预填实测 comparisons、结论与六类 claims 真实锚点，人工审校 ack 后放行。
+5. 封闭契约投影编译六份产物；6. 八项只读门禁签发，PASS/FAIL 均刷新简报与诊断，audit 幂等可重跑。
+ErrorAccumulator 一次聚合全量错误与 fix_hint，一次修完；全链路输出 <= 3200 字符、单调翻页不死循环不跳页；
+final_reply_brief.md <= 1100 字符 / 400 token，优先保结论分级、门禁与产物清单。
 
 三大命名核心机制：
 - 三源防偷换参数锁：论文引句、AST 默认值、实际调用三方核验，param_spec_sha256 冻结，静默替换即退 2。

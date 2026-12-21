@@ -21,6 +21,26 @@ import zlib
 from html.parser import HTMLParser
 from pathlib import Path
 
+from harness_core.common_schema import (
+    build_schema_placeholder,
+    prune_closed,
+    status_of,
+    with_status,
+)
+from harness_core.common_schema import (
+    validate_against_contract as _core_validate,
+)
+from harness_core.common_schema import downgrade as downgrade_closed
+from harness_core.bounded_io import (
+    compile_final_reply_brief,
+    estimate_tokens,
+    md_bullets,
+    md_table,
+    truncate_text_bounded,
+)
+from harness_core.bounded_io import paginate_items as paginate_page
+from harness_core.error_accumulator import AccumulatedValidationError, ErrorAccumulator
+
 VERSION = "1.0"
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1068,8 +1088,16 @@ def compact(text):
 
 def set_status(obj, schema, partial=False):
     """Use the contract's spelling for each publication stage."""
-    props = schema.get("properties") or {}
-    if schema.get("additionalProperties") is False and "status" not in props:
+    if isinstance(schema, dict) and "_card_a_view" in schema:
+        state = status_of(schema, not partial)
+        if state is None:
+            obj.pop("status", None)
+        else:
+            obj["status"] = state
+        return
+    view = contract_view(schema)
+    props = view.get("properties") or {}
+    if view.get("additionalProperties") is False and "status" not in props:
         obj.pop("status", None)
         return
     choices = props["status"].get("enum") if isinstance(props.get("status"), dict) else None
@@ -1093,10 +1121,15 @@ def set_status(obj, schema, partial=False):
 
 def downgrade(obj, failures, schema):
     set_status(obj, schema, partial=True)
-    if schema.get("additionalProperties") is not False or "blocking_issues" in (
-        schema.get("properties") or {}
+    view = contract_view(schema)
+    if view.get("additionalProperties") is not False or "blocking_issues" in (
+        view.get("properties") or {}
     ):
         obj["blocking_issues"] = unique(list(obj.get("blocking_issues") or []) + failures)
+    if isinstance(schema, dict) and "_card_a_view" in schema:
+        pruned = prune_closed(dict(obj), schema)
+        obj.clear()
+        obj.update(pruned)
 
 
 seq = arr
@@ -1151,6 +1184,89 @@ def resolve_refs(node, root, notes, stack=()):
     if isinstance(extra.get("required"), list) and isinstance(own.get("required"), list):
         merged["required"] = unique(extra["required"] + own["required"])
     return merged
+
+
+ADVANCED_KEYS = (
+    "unevaluatedProperties", "unevaluatedItems", "if", "not",
+    "$recursiveRef", "$dynamicRef", "dependentSchemas", "patternProperties", "prefixItems",
+)
+
+
+def _has_advanced(node, seen=None):
+    if isinstance(node, dict):
+        if seen is None:
+            seen = set()
+        if id(node) in seen:
+            return False
+        seen.add(id(node))
+        if any(k in node for k in ADVANCED_KEYS):
+            return True
+        return any(_has_advanced(v, seen) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_advanced(v, seen) for v in node)
+    return False
+
+
+def _has_recursive_ref(root):
+    def target(ref):
+        if not isinstance(ref, str) or not ref.startswith("#/"):
+            return None
+        cur = root
+        for bit in ref[2:].split("/"):
+            bit = bit.replace("~1", "/").replace("~0", "~")
+            if not isinstance(cur, dict) or bit not in cur:
+                return None
+            cur = cur[bit]
+        return cur
+
+    def refs_in(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("$ref"), str):
+                yield node["$ref"]
+            for value in node.values():
+                yield from refs_in(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from refs_in(value)
+
+    for ref in set(refs_in(root)):
+        seen, pending = set(), [ref]
+        while pending:
+            cur = pending.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            subtree = target(cur)
+            if subtree is None:
+                continue
+            for nxt in refs_in(subtree):
+                if nxt == ref:
+                    return True
+                pending.append(nxt)
+    return False
+
+
+def contract_view(schema):
+    if isinstance(schema, dict) and isinstance(schema.get("_card_a_view"), dict):
+        return schema["_card_a_view"]
+    return schema if isinstance(schema, dict) else {}
+
+
+def _preserve_advanced(raw, notes):
+    from harness_core.common_schema import schema_choices
+
+    props, req, addl = {}, [], None
+    for group in schema_choices(raw, raw):
+        for branch in group:
+            props.update(obj(branch.get("properties")))
+            req += arr(branch.get("required"))
+            if branch.get("additionalProperties") is False:
+                addl = False
+    view = {"properties": props, "required": unique(req)}
+    if addl is not None:
+        view["additionalProperties"] = addl
+    notes.append("Draft 2020-12 contract preserved; validated by harness_core.common_schema")
+    return {**raw, "_card_a_view": view}
 
 
 def flatten_schema(node, active=()):
@@ -1259,6 +1375,8 @@ def contract(raw, notes=None):
                 return inner
         if "text_spec" in raw:
             return contract(str(raw["text_spec"]), notes)
+    if _has_advanced(raw) or _has_recursive_ref(raw):
+        return _preserve_advanced(raw, notes)
     raw = resolve_refs(raw, raw, notes)
     if any(op in raw for op in ("allOf", "anyOf", "oneOf")):
         view = flatten_schema(raw)
@@ -1332,6 +1450,10 @@ def shape(spec, notes, key):
 
 
 def validate(value, spec, notes, path="$", seen=None):
+    if seen is None and isinstance(spec, dict) and (
+        "_card_a_view" in spec or _has_advanced(spec)
+    ):
+        return _core_validate(value, spec, notes)
     if isinstance(spec, bool):
         return [] if spec else [path + ": disallowed"]
     spec = obj(spec)
@@ -1376,8 +1498,10 @@ def validate(value, spec, notes, path="$", seen=None):
             spec.get("uniqueItems") and len(set(map(fingerprint, value))) != len(value)
         ):
             errors.append(path + ": size/uniqueness")
-    if ("enum" in spec and value not in spec["enum"]) or ("const" in spec and value != spec["const"]):
-        errors.append(path + ": enum/const mismatch")
+    if "enum" in spec and value not in spec["enum"]:
+        errors.append(f"{path}: enum/const mismatch (got {value!r}, allowed={spec['enum']})")
+    if "const" in spec and value != spec["const"]:
+        errors.append(f"{path}: enum/const mismatch (got {value!r}, expected={spec['const']!r})")
     if isinstance(value, dict):
         props = spec.get("properties") or {}
         req = spec.get("required", [])
@@ -1429,7 +1553,7 @@ PLACEHOLDER_FULL = re.compile(
 )
 PLACEHOLDER_INLINE = re.compile(
     r"\bTODO\b|\bTBD\b|(?i:\b(?:TODO|TBD)\s*[:：]|\bplaceholder\b)"
-    r"|待填(?:写)?|待补充|待完善|这里填写|请填写|请替换|占位(?!性)"
+    r"|待填(?:写)?|待补充|待完善|这里填写|请填写|请替换|占位(?!性)|\{\{[A-Z0-9_]+\}\}"
 )
 PLACEHOLDER_RE = PLACEHOLDER_INLINE
 
@@ -1627,7 +1751,8 @@ paginate_items = page_items
 
 
 def project_to_contract(schema, base, extra, projection):
-    props = obj(schema.get("properties"))
+    view = contract_view(schema)
+    props = obj(view.get("properties"))
     combined = {**extra, **base}
     for key, path in projection.items():
         val = combined
@@ -1636,7 +1761,7 @@ def project_to_contract(schema, base, extra, projection):
         combined[key] = val
     result = {}
     for k, v in combined.items():
-        if schema.get("additionalProperties") is False and k not in props:
+        if view.get("additionalProperties") is False and k not in props:
             continue
         s = obj(props.get(k))
         types = s.get("type") if isinstance(s.get("type"), list) else (
@@ -1649,8 +1774,10 @@ def project_to_contract(schema, base, extra, projection):
                 v = {"text": v}
         if k == "reproducibility_verdict" and "string" in types and isinstance(v, dict):
             v = v["overall_verdict"]
-        if v is not None or k in (schema.get("required") or []):
+        if v is not None or k in (view.get("required") or []):
             result[k] = v
+    if isinstance(schema, dict) and "_card_a_view" in schema:
+        result = prune_closed(result, schema)
     set_status(result, schema)
     return result
 
@@ -1696,18 +1823,27 @@ BRIEF_BOUNDARY_RE = re.compile(
     re.I,
 )
 BRIEF_NEGATION_RE = re.compile(
-    r"未提供|尚未|未验证|未开展|不涉及|并未|不是|不代表|不构成|不等于|并非|不能|未能|无法|未复现|"
+    r"未提供|尚未|未验证|未开展|未实施|未做|未进行|未执行|未运行|未采用|不属于|不视为|不在[^，,。；;!\n]{0,12}范围内|不涉及|并未|不是|不代表|不构成|不等于|并非|不能|未能|无法|未复现|"
+    r"不对|不作|不做|不宣称|不声称|不声明|未宣称|未声明|未取得|未获得|未获取|未拿到|未包含|不包含|不包括|不含有|不具备|不证明|不确认|不证实|不保证|不涵盖|无原始|无物理|无全量|无原|未见|未发现|不存在|未随包|无从|"
     r"缺少|缺失|没有|禁止|不得|仅限|非原作者|非物理|非全量|需另行获取|待补充|超出范围|是否|可能|尚待|仍待|"
     r"\b(?:no|not|never|cannot|missing|without|unavailable|absent|omitted|lacks|"
     r"limited to|only synthetic|cannot prove|not equivalent|"
     r"nor|neither|unable|whether|potential|may|might|remain|remains|unclear|unverified)\b|n['’]t\b",
     re.I,
 )
-BRIEF_CLAUSE_SPLIT = re.compile(
-    r"[，,。；;!\n]|(?<!\d)(?<!\bFig)(?<!\bFigs)(?<!\bvs)(?<!\bal)(?<!\bDr)(?<!\bNo)"
-    r"(?<!\be\.g)(?<!\bi\.e)\.(?!\d)(?=\s|$)|但是|然而|但|\bbut\b",
+CLAUSE_SPLIT = re.compile(
+    r"[。；;!\n]|(?<!\d)(?<!\bFig)(?<!\bFigs)(?<!\bvs)(?<!\bal)(?<!\bDr)(?<!\bNo)"
+    r"(?<!\be\.g)(?<!\bi\.e)\.(?!\d)(?=\s|$)"
+    r"|但是?|然而|不过|(?<!冷|忘|退)却|反而"
+    r"|(?<!cannot )(?<!not )(?<!never )\b(?:but|however|yet|nevertheless)\b",
     re.I,
 )
+BRIEF_CLAUSE_SPLIT = CLAUSE_SPLIT
+
+
+def clauses(text):
+    """Split into whole clauses only at sentence enders/adversatives; never at commas."""
+    return [part for part in CLAUSE_SPLIT.split(string(text)) if part]
 
 
 def brief_clause_unsafe(text):
@@ -1816,20 +1952,32 @@ def make_brief(
         if len(elastic) >= 3:
             break
     brief = "\n".join(header + grading + middle + elastic + footer)
-    while len(brief) > 1100 and elastic:
+    while (len(brief) > 1100 or estimate_tokens(brief) > 400) and elastic:
         elastic.pop()
         brief = "\n".join(header + grading + middle + elastic + footer)
     shrinkable = [(grading, i) for i in range(1, len(grading))] + [
         (middle, i) for i in range(len(middle)) if not middle[i].startswith(("门禁:", "Gate "))
     ]
-    while len(brief) > 1100 and shrinkable:
+    while (len(brief) > 1100 or estimate_tokens(brief) > 400) and shrinkable:
         seq_ref, idx = max(shrinkable, key=lambda pair: len(pair[0][pair[1]]))
         current = seq_ref[idx]
         if len(current) <= 24:
             shrinkable.remove((seq_ref, idx))
             continue
-        seq_ref[idx] = safe_excerpt(current, max(24, len(current) - (len(brief) - 1100) - 1))
+        over = len(brief) - 1100
+        if over <= 0:
+            over = max(24, len(current) // 4)
+        seq_ref[idx] = safe_excerpt(current, max(24, len(current) - over - 1))
         brief = "\n".join(header + grading + middle + elastic + footer)
+    if len(brief) > 1100 or estimate_tokens(brief) > 400:
+        brief = compile_final_reply_brief(
+            status=str(publish_status),
+            deliverables=list(names),
+            findings=[grading[0], *middle],
+            warnings_or_gaps=[safe_excerpt(str(x), 120) for x in uncertainty][:3],
+            max_tokens=400,
+            max_chars=1100,
+        )
     return brief
 
 
@@ -1913,14 +2061,258 @@ TAX = load(ROOT / "config/attribution_taxonomy.yaml")
 POL = load(ROOT / "config/sandbox_policy.yaml")
 
 
+RESULT_HARD_MAX_BYTES = 72000
+RESULT_COMPACT_TARGET_BYTES = 66000
+
+
+def result_serialized_bytes(value):
+    return len(dump(value).encode("utf-8"))
+
+
+def _trim_str_val(text, cap):
+    s = str(text)
+    if len(s) <= cap:
+        return s
+    return s[: max(1, cap - 1)] + "…"
+
+
+def _slim_dict_vals(d, str_cap):
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, str):
+            out[k] = _trim_str_val(v, str_cap)
+        elif isinstance(v, list):
+            out[k] = [
+                _trim_str_val(x, str_cap) if isinstance(x, str)
+                else (_slim_dict_vals(x, str_cap) if isinstance(x, dict) else x)
+                for x in v[:8]
+            ]
+        elif isinstance(v, dict):
+            out[k] = _slim_dict_vals(v, str_cap)
+        else:
+            out[k] = v
+    return out
+
+
+def _slim_s8_item(item, key, str_cap=100, drop_heavy=True):
+    if isinstance(item, str):
+        return _trim_str_val(item, str_cap)
+    if not isinstance(item, dict):
+        return item
+    out = dict(item)
+    if drop_heavy:
+        if key == "method_runs":
+            for hk in ("environment", "command", "replay_cmd", "input_sha256", "artifacts", "stdout", "stderr", "stdout_sha256", "stderr_sha256"):
+                out.pop(hk, None)
+        elif key == "inventory_summary":
+            for hk in ("preview", "defaults", "entrypoints", "issues", "metadata"):
+                out.pop(hk, None)
+        elif key == "sources":
+            if isinstance(out.get("sha256"), str) and len(out["sha256"]) > 16:
+                out["sha256"] = out["sha256"][:16]
+    for k, v in list(out.items()):
+        if isinstance(v, str):
+            if k in ("method_id", "metric_id", "param_id", "attr_id", "claim_id", "item_id", "asset_id",
+                     "status", "run_status", "category", "primary_category", "kind", "strength",
+                     "conflict_status", "source_classification", "comparison_rule", "unit", "source"):
+                continue
+            out[k] = _trim_str_val(v, str_cap)
+        elif isinstance(v, list):
+            if k == "citations":
+                out[k] = [
+                    {ck: (_trim_str_val(cv, str_cap) if isinstance(cv, str) and ck != "anchor" else cv)
+                     for ck, cv in obj(c).items()}
+                    for c in v[:3]
+                ]
+            elif k in ("evidence_refs", "covers", "target_methods", "secondary_categories"):
+                out[k] = v[:8]
+            else:
+                out[k] = [_slim_s8_item(x, k, str_cap, False) for x in v[:8]]
+        elif isinstance(v, dict):
+            out[k] = _slim_dict_vals(v, str_cap)
+    return out
+
+
+def _salience_key_s8(item, field_name):
+    if not isinstance(item, dict):
+        return (1, str(item)[:32])
+    if field_name == "metric_comparisons":
+        st = str(item.get("status") or "")
+        prio = 0 if st not in ("pass", "") or item.get("within_tolerance") is False else 1
+        return (prio, f"{item.get('method_id')}:{item.get('metric_id')}:{st}")
+    if field_name == "method_runs":
+        prio = 0 if (item.get("run_status") != "ok" or item.get("self_reported_vs_recomputed_mismatch")) else 1
+        return (prio, f"{item.get('method_id')}:{item.get('run_status')}")
+    if field_name == "param_alignment":
+        cs = str(item.get("conflict_status") or "")
+        prio = 0 if cs not in ("aligned", "") else 1
+        return (prio, f"{cs}:{item.get('name')}")
+    if field_name == "attributions":
+        return (0, f"{item.get('primary_category')}:{len(arr(item.get('covers')))}")
+    if field_name == "claims":
+        return (0, f"{item.get('category')}")
+    if field_name in ("inventory_summary", "sources"):
+        prio = 0 if item.get("status") not in ("ok", None) else 1
+        return (prio, f"{item.get('kind')}:{Path(str(item.get('path', ''))).suffix}")
+    if field_name == "missing_declared_items":
+        return (0, f"{item.get('item_type')}")
+    if field_name == "method_a_vs_method_b_diff":
+        prio = 0 if item.get("significant") else 1
+        return (prio, f"{item.get('metric_id')}")
+    return (1, str(item)[:24])
+
+
+def _stratified_sample_s8(items, field_name, limit):
+    if limit <= 0:
+        limit = 1
+    if len(items) <= limit:
+        return list(items)
+    indexed = list(enumerate(items))
+    ranked = sorted(indexed, key=lambda pair: (_salience_key_s8(pair[1], field_name), pair[0]))
+    buckets = {}
+    for idx, item in ranked:
+        prio, grp = _salience_key_s8(item, field_name)
+        buckets.setdefault((prio, grp), []).append((idx, item))
+    picked = []
+    seen = set()
+    # First round-robin across (prio, group) buckets prioritized by prio=0 first
+    ordered_keys = sorted(buckets.keys())
+    while len(picked) < limit:
+        progressed = False
+        for bk in ordered_keys:
+            if buckets[bk]:
+                idx, item = buckets[bk].pop(0)
+                if idx not in seen:
+                    seen.add(idx)
+                    picked.append((idx, item))
+                    progressed = True
+                    if len(picked) >= limit:
+                        break
+        if not progressed:
+            break
+    picked.sort(key=lambda pair: pair[0])
+    return [item for _, item in picked]
+
+
+def compact_result_to_budget(result, schema, max_bytes=RESULT_HARD_MAX_BYTES, target_bytes=RESULT_COMPACT_TARGET_BYTES):
+    """Tier-0 lossless bypass (<=max_bytes); Tier-1 stratified salience compaction (>max_bytes)."""
+    if not isinstance(result, dict):
+        return result, False
+    if result_serialized_bytes(result) <= max_bytes:
+        return result, False
+
+    import copy
+    cur = copy.deepcopy(result)
+    view = contract_view(schema) if isinstance(schema, dict) else {}
+    req_set = set(arr(view.get("required")))
+    is_closed = view.get("additionalProperties") is False or (
+        isinstance(schema, dict) and "_card_a_view" in schema and schema["_card_a_view"].get("closed")
+    )
+    baseline_errors = set(validate_against_contract(cur, schema, []))
+
+    def _ok(cand):
+        return set(validate_against_contract(cand, schema, [])) <= baseline_errors
+
+    # Stage 1: Slim heavy dict/list sub-objects without dropping any array element yet
+    for key in ("method_runs", "inventory_summary", "sources", "param_alignment", "metric_comparisons", "attributions", "claims"):
+        if isinstance(cur.get(key), list) and cur[key]:
+            trial = dict(cur)
+            trial[key] = [_slim_s8_item(x, key, str_cap=160, drop_heavy=True) for x in cur[key]]
+            if _ok(trial):
+                cur = trial
+    if isinstance(cur.get("environment_snapshot"), dict) and result_serialized_bytes(cur) > target_bytes:
+        trial = dict(cur)
+        snap = dict(cur["environment_snapshot"])
+        for dk in ("packages", "env"):
+            if isinstance(snap.get(dk), dict) and len(snap[dk]) > 12:
+                keys = sorted(snap[dk])[:12]
+                snap[dk] = {k: snap[dk][k] for k in keys}
+        trial["environment_snapshot"] = snap
+        if _ok(trial):
+            cur = trial
+
+    # Stage 2: Stratified salience sampling across list fields (NEVER zero a non-empty list)
+    list_order = [
+        "method_runs", "metric_comparisons", "method_a_vs_method_b_diff",
+        "param_alignment", "attributions", "claims",
+        "inventory_summary", "sources", "missing_declared_items",
+        "env_comparison", "uncertainty", "change_records",
+    ]
+    for k_lim, str_cap in ((32, 110), (20, 88), (12, 68), (8, 52), (5, 40), (3, 28), (1, 20)):
+        if result_serialized_bytes(cur) <= target_bytes:
+            break
+        other_lists = sorted(
+            [k for k, v in cur.items() if isinstance(v, list) and v and k not in list_order],
+            key=lambda k: result_serialized_bytes(cur[k]),
+            reverse=True,
+        )
+        for key in list_order + other_lists:
+            val = cur.get(key)
+            if not isinstance(val, list) or not val:
+                continue
+            lim = max(1, k_lim)
+            if key == "claims":
+                lim = max(lim, min(len(val), 6))
+            sampled = _stratified_sample_s8(val, key, lim)
+            slimmed = [_slim_s8_item(x, key, str_cap=str_cap, drop_heavy=True) for x in sampled]
+            trial = dict(cur)
+            trial[key] = slimmed
+            if _ok(trial):
+                cur = trial
+            elif len(sampled) < len(val):
+                trial_raw = dict(cur)
+                trial_raw[key] = sampled
+                if _ok(trial_raw):
+                    cur = trial_raw
+        if isinstance(cur.get("aggregates"), dict) and result_serialized_bytes(cur) > target_bytes:
+            kept_mids = {x.get("method_id") for x in arr(cur.get("metric_comparisons")) if isinstance(x, dict)} | {
+                x.get("method_id") for x in arr(cur.get("method_runs")) if isinstance(x, dict)
+            }
+            if kept_mids and len(cur["aggregates"]) > len(kept_mids):
+                trial = dict(cur)
+                trial["aggregates"] = {k: v for k, v in cur["aggregates"].items() if k in kept_mids}
+                if _ok(trial):
+                    cur = trial
+
+    # Stage 3: Trim optional large dict/non-required keys only if still above max_bytes
+    if result_serialized_bytes(cur) > max_bytes:
+        for k in sorted(
+            [k for k in cur if k not in req_set and k not in ("case_id", "status", "summary", "reproducibility_verdict")],
+            key=lambda x: result_serialized_bytes(cur[x]),
+            reverse=True,
+        ):
+            if result_serialized_bytes(cur) <= max_bytes:
+                break
+            trial = dict(cur)
+            trial.pop(k, None)
+            if _ok(trial):
+                cur = trial
+
+    # Stage 4: Attach _index_refs for open schemas when budget permits
+    if not is_closed:
+        trial = dict(cur)
+        trial["_index_refs"] = {"compacted": True, "result_full": "_index/result_full.json"}
+        if _ok(trial) and result_serialized_bytes(trial) <= max_bytes:
+            cur = trial
+
+    return cur, True
+
+
 def get_contract(case, notes):
     c = contract(obj(case).get("output_contract"), notes)
     return c or load(ROOT / "schemas/result_fallback.schema.json")
 
 
-def validate_against_contract(result, c, notes=None):
+def validate_against_contract(result, c, notes=None, *, root=None, root_schema=None,
+                              return_details=False, accumulator=None):
     if notes is None:
         notes = []
+    if return_details or accumulator is not None or root is not None or root_schema is not None:
+        return _core_validate(
+            result, c, notes,
+            root_schema=root if root is not None else root_schema,
+            return_details=return_details, accumulator=accumulator,
+        )
     return validate(result, c, notes)
 
 

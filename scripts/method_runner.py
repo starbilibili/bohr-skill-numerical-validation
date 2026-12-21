@@ -1,4 +1,5 @@
 import ast
+import copy
 import csv
 import io
 import json
@@ -35,10 +36,12 @@ from common import (
     page_items,
     parser,
     replay,
+    readlines,
     rows,
     run_cli,
     safe,
     signature,
+    string,
     unique,
     write,
     write_partial_diagnostics,
@@ -212,7 +215,7 @@ def recompute_metrics(pred, truth=None):
             rmse=math.sqrt(mse),
             mse=mse,
             max_abs_err=max(e),
-            accuracy=e.count(0) / len(e),
+            accuracy=sum(1 for x, y in zip(pred, truth) if math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-12)) / len(e),
         )
         if norm:
             out["rel_l2_err"] = math.sqrt(ss / norm)
@@ -235,9 +238,31 @@ def read_data(p):
     return json.loads(s)
 
 
+def parse_numeric_cell(raw):
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError("non_finite_result: non-finite numeric cell " + str(raw))
+        return val
+    s = str(raw).strip()
+    if re.fullmatch(r"[+-]?(?:nan|inf|infinity)", s, re.I):
+        raise ValueError("non_finite_result: non-finite numeric cell " + s)
+    s = re.sub(r"\s*(?:±|\+/-).*$", "", s)
+    s = re.sub(r"(?<=\d)[*†‡]+$", "", s).strip()
+    s = s.replace(",", "")
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?\s*/\s*[-+]?\d+(?:\.\d+)?", s):
+        num, den = s.split("/", 1)
+        val = float(num) / float(den)
+    else:
+        val = float(s)
+    if not math.isfinite(val):
+        raise ValueError("non_finite_result: non-finite numeric cell " + str(raw))
+    return val
+
+
 def column(data, key):
     vals = [r[key] for r in data] if isinstance(data, list) and key else field(data, key)
-    return [float(v) for v in vals]
+    return [parse_numeric_cell(v) for v in vals]
 
 
 def parse_outputs(d, root, m, stdout):
@@ -254,7 +279,9 @@ def parse_outputs(d, root, m, stdout):
                     try:
                         data.update(obj(json.loads(line)))
                     except ValueError:
-                        for k, v in re.findall(r"([\w.-]+)\s*[:=]\s*([-+eE\d.]+)", line):
+                        for k, v in re.findall(r"([\w.-]+)\s*[:=]\s*([-+eE\d.]+|nan|[+-]?inf)(?![a-zA-Z0-9_])", line, re.I):
+                            if v.lower() in ("nan", "inf", "-inf", "+inf"):
+                                raise ValueError("non_finite_result: stdout reported " + k + "=" + v)
                             try:
                                 val = float(v)
                             except (ValueError, OverflowError):
@@ -265,10 +292,16 @@ def parse_outputs(d, root, m, stdout):
             data = read_data(safe(d, path))
             if isinstance(data, list):
                 data = data[ex.get("row") or 0]
+        for dk, dv in obj(data).items():
+            if isinstance(dv, float) and not math.isfinite(dv):
+                raise ValueError("non_finite_result: metric " + str(dk) + "=" + str(dv))
         for k, v in (obj(ex.get("fields")) or {k: k for k, v in obj(data).items() if number(v)}).items():
-            x = float(field(data, v))
+            raw_val = field(data, v)
+            if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                raise ValueError("non_finite_result: metric " + str(k) + "=" + str(raw_val))
+            x = float(raw_val)
             if not number(x):
-                raise ValueError("invalid metric")
+                raise ValueError("non_finite_result: invalid metric " + str(k) + "=" + str(raw_val))
             reported[k] = x
     specs = m.get("recompute_spec")
     for s in rows(specs) if isinstance(specs, list) else [specs] if obj(specs) else []:
@@ -278,16 +311,31 @@ def parse_outputs(d, root, m, stdout):
         truth = column(y, s["truth"]) if s.get("truth") else None
         if s.get("id_column"):
             key = s["id_column"]
-            ids = [x[key] for x in table]
-            if ids != [x[key] for x in y] or len(set(ids)) != len(ids):
+            if isinstance(table, dict):
+                if key not in table or not isinstance(table[key], list):
+                    raise ValueError(f"row identity mismatch: id_column {key!r} absent in {s['path']}; omit id_column for positional alignment")
+                ids = table[key]
+            elif isinstance(table, list) and all(isinstance(x, dict) and key in x for x in table):
+                ids = [x[key] for x in table]
+            else:
+                raise ValueError(f"row identity mismatch: id_column {key!r} absent in {s['path']}; omit id_column for positional alignment")
+            if isinstance(y, dict):
+                y_ids = y.get(key)
+            elif isinstance(y, list) and all(isinstance(x, dict) and key in x for x in y):
+                y_ids = [x[key] for x in y]
+            else:
+                y_ids = None
+            if y_ids is None or ids != y_ids or len(set(ids)) != len(ids):
                 raise ValueError("row identity mismatch")
         values = recompute_metrics(pred, truth)
         for k, v in (obj(s.get("metrics")) or {k: k for k in values}).items():
+            if v not in values:
+                raise ValueError(f"metric {v!r} undefined for supplied truth/prediction")
             computed[k] = values[v]
     mismatch = {}
     for k in reported.keys() & computed.keys():
         delta = abs(reported[k] - computed[k])
-        if delta > 1e-9 or delta > 1e-6 * abs(computed[k]):
+        if not math.isclose(reported[k], computed[k], rel_tol=1e-6, abs_tol=1e-9):
             mismatch[k] = delta
     return dict(
         self_reported_metrics=reported,
@@ -350,13 +398,13 @@ def probe_bwrap():
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             timeout=5, env=POL["env"],
         )
-    except (FileNotFoundError, PermissionError) as exc:
-        return [], "bwrap not executable: " + str(exc)
+    except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired, OSError) as exc:
+        return [], "bwrap probe failed (" + type(exc).__name__ + "): " + str(exc)[:200]
     if result.returncode:
         detail = result.stderr.decode(errors="replace").strip()[:512]
         if re.search(r"namespace|userns|unshare|operation not permitted|permission denied", detail, re.I):
             return [], "bwrap namespace isolation denied: " + detail
-        raise ValueError("bwrap probe failed: " + detail)
+        return [], "bwrap probe failed: " + detail
     return cmd, None
 
 
@@ -384,7 +432,7 @@ def readonly_snapshot(base, rid, files, hashes):
     return str(snapshot.resolve())
 
 
-def single(w, plan, inv, m, seed, timeout):
+def single(w, plan, inv, m, seed, timeout, cached_probe=None):
     mid = m["method_id"]
     rid = mid + "_" + str(seed)
     r = dict(
@@ -421,7 +469,8 @@ def single(w, plan, inv, m, seed, timeout):
                 raise ValueError("invalid input")
             files[name] = p
             r["input_sha256"][name] = asset["sha256"]
-        cmd, reason = probe_bwrap()
+        base_cmd, reason = cached_probe if cached_probe is not None else probe_bwrap()
+        cmd = list(base_cmd)
         base = mkdir(safe(w, "sandbox", False))
         d = fresh_directory(base, rid)
         cwd = str(d.resolve())
@@ -481,7 +530,10 @@ def single(w, plan, inv, m, seed, timeout):
         elif not reason and "bwrap:" in (w / r["stderr"]).read_text(errors="replace"):
             r["run_status"] = "sandbox_policy_blocked"
     except Exception as e:
-        r["error"] = str(e) or type(e).__name__
+        msg = str(e) or type(e).__name__
+        r["error"] = msg
+        if "non_finite_result" in msg:
+            r["non_finite_detected"] = True
     return r
 
 
@@ -517,60 +569,167 @@ def aggregate(runs):
     return out
 
 
-def build_verification_skeleton(plan, summary, inv, env):
+def build_verification_skeleton(plan, summary, inv, env, chunks=()):
+    from diff_and_attribution import recompute_comparisons, verdict as derive_verdict
+
     mids = [m["method_id"] for m in rows(plan.get("methods"))]
-    comparisons = [
-        dict(method_id=mid, metric_id=t["metric_id"], measured_value=None)
-        for t in rows(plan.get("tolerance_contract"))
-        for mid in sorted(arr(t.get("target_methods")) or mids)
+    agg = obj(summary.get("aggregates"))
+    runs = rows(summary.get("runs"))
+    table, cross = [], []
+    try:
+        table, cross = recompute_comparisons(plan, agg)
+    except Exception:
+        table, cross = [], []
+    if table:
+        comparisons = [dict(row) for row in table]
+    else:
+        comparisons = [
+            dict(method_id=mid, metric_id=t["metric_id"], measured_value=None)
+            for t in rows(plan.get("tolerance_contract"))
+            for mid in sorted(arr(t.get("target_methods")) or mids)
+        ]
+    covers = [c["method_id"] + ":" + c["metric_id"] for c in comparisons]
+    needed = {c["method_id"] + ":" + c["metric_id"] for c in table if c.get("status") != "pass"}
+    needed.update(x["pair"] + ":" + x["metric_id"] for x in cross if x.get("significant"))
+    needed.update(
+        r["method_id"] + ":" + k + ":mismatch"
+        for r in runs
+        for k in (r.get("mismatch_details") or {})
+    )
+    overall = derive_verdict(table) if table else ""
+    per_method = (
+        {m: derive_verdict([x for x in table if x["method_id"] == m]) for m in agg}
+        if table else {mid: "" for mid in mids}
+    )
+    n_pass = sum(1 for c in table if c.get("status") == "pass")
+    n_fail = sum(1 for c in table if c.get("status") == "fail_exceeds_tolerance")
+    verdict_summary = (
+        f"在供给的合成输入上独立复算：{n_pass} 项指标通过事前容差，{n_fail} 项超差。"
+        "本结论仅限供给样本，不构成原作者代码、物理实验或全量基准的复现。"
+    )
+    env_rows = arr(env.get("env_comparison"))
+    env_diff = [x for x in env_rows if x.get("status") not in ("match", "unspecified_in_paper")]
+    param_conflicts = [
+        x for x in arr(env.get("param_alignment")) if x.get("conflict_status") != "aligned"
     ]
-    covers = [
-        c["method_id"] + ":" + c["metric_id"]
-        for c in comparisons
-    ]
-    categories = TAX["claims"]
-    claims = [
-        dict(
-            claim_id=f"C{i + 1:02}",
-            category=cat,
-            text="",
-            kind="",
-            strength="",
-            citations=[dict(anchor="", quote="")],
+    data_refs = [
+        x["asset_id"] for x in arr(inv.get("assets")) if x.get("kind") == "dataset_or_baseline_table"
+    ] + [x["item_id"] for x in arr(inv.get("missing_declared_items"))]
+    code_chunks = [c for c in chunks if c.get("kind") == "candidate_method" and not c.get("in_references")]
+    code_refs = [c["path"] + ":" + str(c["line"]) for c in code_chunks]
+    conflict_anchors = [x.get("code_anchor") for x in param_conflicts if x.get("code_anchor") in set(code_refs)]
+    if param_conflicts:
+        primary = "parameter_mismatch"
+        secondary = ["implementation_detail_diff"] if conflict_anchors else []
+        refs = unique([x["param_id"] for x in param_conflicts][:4] + conflict_anchors[:2])
+    elif env_diff:
+        primary, secondary, refs = "environment_mismatch", [], [x["env_id"] for x in env_diff][:4]
+    elif data_refs:
+        primary, secondary, refs = "data_missing_or_version", [], data_refs[:4]
+    else:
+        primary, secondary, refs = "implementation_detail_diff", [], code_refs[:4]
+    attributions = []
+    if needed or refs:
+        attributions.append(
+            dict(
+                attr_id="ATTR01",
+                primary_category=primary,
+                secondary_categories=secondary,
+                evidence_refs=refs,
+                explanation="参数配置或实现路径与论文声明存在差异，独立复算指标超出事前容差或与自报值不符（需结合源码与环境差异核实）。",
+                covers=sorted(needed) or covers,
+            )
         )
-        for i, cat in enumerate(categories)
+    paper_chunks = [
+        c for c in chunks if c.get("kind") == "paper_or_supplement" and not c.get("in_references")
     ]
+    other_chunks = [c for c in chunks if c.get("kind") in ("case", "task") and not c.get("in_references")]
+    env_chunks = [c for c in chunks if "requirements" in str(c.get("path", "")) and not c.get("in_references")]
+
+    def cite(pool):
+        for c in pool:
+            if string(c.get("text")):
+                return [dict(anchor=c["anchor"], quote=c["text"])]
+        return [dict(anchor="", quote="")]
+
+    def numbered(pool):
+        hits = [c for c in pool if re.search(r"\d", str(c.get("text", "")))]
+        return hits or pool
+
+    run_cites, run_anchor = [dict(anchor="", quote="")], ""
+    for mid, group in agg.items():
+        for metric, stat in obj(group).items():
+            run_anchor = f"runs:{mid}:{metric}"
+            run_cites = [dict(anchor=run_anchor, quote=str(stat.get("mean")))]
+            break
+        if run_anchor:
+            break
+    synth_pool = [c for c in paper_chunks if re.search(r"synthetic|合成", str(c.get("text", "")), re.I)]
+    metric_bits = ", ".join(
+        f"{c['method_id']} {c['metric_id']}={c['measured_value']} ({c['status']})"
+        for c in comparisons if c.get("measured_value") is not None
+    )
+    exec_text = (
+        f"独立复算实测均值：{metric_bits}（来源 runs 锚点）。"
+        if metric_bits
+        else "指标均值由隔离运行独立复算得出，见 runs 锚点。"
+    )
+    claim_specs = [
+        ("inventory_boundary", "输入为合成试验包；原始实验数据与原作者仓库未提供。", "fact",
+         cite(synth_pool or paper_chunks or other_chunks)),
+        ("environment", "声明环境以清单为准；与当前环境的差异见环境对照表。", "fact",
+         cite(env_chunks or other_chunks or paper_chunks)),
+        ("parameter_alignment", "参数三源对齐以非参考区原文与真实源码行号为证。", "fact",
+         cite(numbered(paper_chunks) or code_chunks)),
+        ("execution_metric", exec_text, "fact", run_cites),
+        ("attribution", "差异归因以源码行号、参数冲突记录及复算结果为证，限当前供给样本。", "inference",
+         cite(code_chunks or numbered(paper_chunks))),
+        ("verdict", verdict_summary, "inference", run_cites if run_anchor else cite(paper_chunks)),
+    ]
+    claims = [
+        dict(claim_id=f"C{i + 1:02}", category=cat, text=text, kind=kind,
+             strength="moderate", citations=cites)
+        for i, (cat, text, kind, cites) in enumerate(claim_specs)
+    ]
+    uncertainty = []
+    missing = arr(inv.get("missing_declared_items"))
+    if missing:
+        uncertainty.append(
+            "缺失声明资产 " + str(len(missing)) + " 项："
+            + "、".join(str(x.get("name_or_ref")) for x in missing[:4])
+            + "；结论限于供给样本。"
+        )
+    if env_diff:
+        uncertainty.append(
+            "声明环境与实测环境存在差异：" + "、".join(str(x.get("name")) for x in env_diff[:4]) + "。"
+        )
+    if not uncertainty:
+        uncertainty.append("结论仅覆盖供给输入与当前方法前提，未验证原始实验条件。")
     return dict(
         comparisons=comparisons,
         reproducibility_verdict=dict(
-            overall_verdict="", method_verdicts={mid: "" for mid in mids}, summary=""
+            overall_verdict=overall, method_verdicts=per_method, summary=verdict_summary
         ),
-        attributions=[
-            dict(
-                attr_id="ATTR01",
-                primary_category="",
-                secondary_categories=[],
-                evidence_refs=[],
-                explanation="",
-                covers=covers,
-            )
-        ],
+        attributions=attributions,
         claims=claims,
         provenance_boundary_ack=False,
-        uncertainty=[],
+        uncertainty=uncertainty,
         contract_values={},
         _guide=dict(
             aggregates=summary.get("aggregates"),
-            env_ids=[x["env_id"] for x in arr(env.get("env_comparison"))],
+            env_ids=[x["env_id"] for x in env_rows],
             param_ids=[x["param_id"] for x in arr(env.get("param_alignment"))],
             asset_ids=[x["asset_id"] for x in arr(inv.get("assets"))],
-            missing_ids=[x["item_id"] for x in arr(inv.get("missing_declared_items"))],
+            missing_ids=[x["item_id"] for x in missing],
             runs_anchors=[
                 "runs:" + mid + ":" + k
-                for mid, g in obj(summary.get("aggregates")).items()
+                for mid, g in agg.items()
                 for k in g
             ],
-            notice="measured_value 取 aggregates 均值乘单位因子；严禁 TODO/TBD/占位符；失败运行不得填零。",
+            needed_covers=sorted(needed),
+            non_ref_anchors=[dict(anchor=c["anchor"], text=c["text"]) for c in (paper_chunks + env_chunks + other_chunks)[:25]],
+            notice="预填值为机器复算骨架：逐项核对原文与源码后确认；measured_value 取 aggregates 均值乘单位因子；"
+                   "严禁 TODO/TBD/占位符；失败运行不得填零；确认边界后将 provenance_boundary_ack 置 true。",
         ),
     )
 
@@ -595,17 +754,52 @@ def main(a):
         return 2
     inv = load(w / INV)
     plan = load(w / PLAN)
+    cached_probe = probe_bwrap()
     results = []
     for m in plan["methods"]:
         for seed in m.get("seeds") or [0]:
-            r = single(w, plan, inv, m, seed, a.timeout)
+            r = single(w, plan, inv, m, seed, a.timeout, cached_probe=cached_probe)
             results.append(r)
             TraceLogger(w).log("method_sandbox_run", **r, sha256=signature(r), status=r["run_status"])
             if r["run_status"] != "ok":
                 errors.append(r["run_id"] + " " + r["run_status"])
+    conv_summary = []
+    for m in plan["methods"]:
+        cs = m.get("convergence_spec")
+        if isinstance(cs, dict) and cs.get("param") and len(arr(cs.get("values"))) >= 2:
+            pname = str(cs["param"])
+            metric_k = str(cs.get("metric") or "mae")
+            vals = sorted([float(v) for v in cs["values"]], reverse=True)
+            pts = []
+            for h_val in vals:
+                m_grid = copy.deepcopy(m)
+                p_plan = copy.deepcopy(plan)
+                for pp in p_plan.get("parameters") or []:
+                    if pp.get("name") == pname and m["method_id"] in arr(pp.get("target_methods")):
+                        pp["actual_run_value"] = h_val
+                seed0 = (m.get("seeds") or [42])[0]
+                gr = single(w, p_plan, inv, m_grid, seed0, a.timeout, cached_probe=cached_probe)
+                err_v = (gr.get("metrics") or {}).get(metric_k)
+                pts.append(dict(h=h_val, value=err_v, run_status=gr.get("run_status")))
+            orders = []
+            for idx_p in range(len(pts) - 1):
+                h1, e1 = pts[idx_p]["h"], pts[idx_p]["value"]
+                h2, e2 = pts[idx_p + 1]["h"], pts[idx_p + 1]["value"]
+                if number(e1) and number(e2) and e1 > 0 and e2 > 0 and h1 > h2 > 0:
+                    orders.append(math.log(e1 / e2) / math.log(h1 / h2))
+            conv_summary.append(dict(
+                method_id=m["method_id"],
+                param=pname,
+                metric=metric_k,
+                points=pts,
+                observed_orders=orders,
+                mean_order=(sum(orders) / len(orders)) if orders else None,
+                expected_order=cs.get("expected_order"),
+            ))
     summary = dict(
         runs=results,
         aggregates=aggregate(results),
+        convergence_summary=conv_summary,
         advisory_issues=unique(note for r in results for note in r["advisory_issues"]),
         blocking_issues=errors,
         **{k: v for k, v in load(w / LOCK).items() if k.endswith("sha256")},
@@ -613,7 +807,7 @@ def main(a):
     write(w / RUN, summary)
     env = load(w / ENV)
     skeleton_path = w / "verification_payload_skeleton.json"
-    write(skeleton_path, build_verification_skeleton(plan, summary, inv, env))
+    write(skeleton_path, build_verification_skeleton(plan, summary, inv, env, readlines(w / "chunks.jsonl")))
     if errors:
         write_partial_diagnostics(
             w,

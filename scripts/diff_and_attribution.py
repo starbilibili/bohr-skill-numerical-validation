@@ -17,10 +17,12 @@ from common import (
     PLAN,
     RUN,
     TAX,
+    ErrorAccumulator,
     TraceLogger,
     arr,
     bounded_print,
     check_schema,
+    clauses,
     has_placeholder,
     hashfile,
     load,
@@ -50,7 +52,7 @@ def factor(t):
     v = t.get("measured_unit") or u
     if u == v:
         return t.get("unit_scale") or 1
-    for group in (["ratio", "percent", "%", "permille", "bps"], ["s", "ms"]):
+    for group in TAX.get("unit_groups", [["ratio", "percent", "%", "permille", "bps"], ["s", "ms"]]):
         if u in group and v in group:
             scale = TAX["units"][v] / TAX["units"][u]
             if t.get("unit_scale") is not None and not math.isclose(t["unit_scale"], scale):
@@ -72,9 +74,10 @@ def compare(mid, t, stat):
         lo, hi = b if isinstance(b, list) else [b, b]
         target = min(max(v, lo), hi)
         d = abs(v - target)
-        rel = d / abs(target) if target else 0 if not d else None
-        a = d <= (t.get("abs_tol") or 0)
-        r = rel is not None and rel <= (t.get("rel_tol") or 0)
+        eps = 1e-12
+        rel = 0.0 if d <= eps else (d / abs(target) if target else None)
+        a = d <= (t.get("abs_tol") or 0) + eps
+        r = rel is not None and rel <= (t.get("rel_tol") or 0) + eps
         ok = {
             "abs_tol": a,
             "rel_tol": r,
@@ -118,7 +121,7 @@ def recompute_comparisons(plan, agg):
         ):
             continue
         d = abs(a["measured_value"] - b["measured_value"])
-        threshold = max(a["abs_tol"] or 0, abs(a["measured_value"]) * (a["rel_tol"] or 0), 1e-9)
+        threshold = max(a["abs_tol"] or 0, abs(a["measured_value"]) * (a["rel_tol"] or 0), 1e-9 * max(1.0, abs(a["measured_value"]), abs(b["measured_value"])))
         cross.append(
             dict(
                 pair="~".join(sorted([a["method_id"], b["method_id"]])),
@@ -145,21 +148,18 @@ def overclaim(text, boundary):
     if isinstance(text, dict):
         return any(
             overclaim(value, boundary) for key, value in text.items()
-            if key not in (
+            if not key.startswith(("missing_", "unavailable_"))
+            and key not in (
                 MISSING, "forbidden_overclaims", "quotes", "citations", "sources",
                 "paper_quote", "baseline_quote", "declared_quote", "code_quote",
             )
         )
     if isinstance(text, list):
         return any(overclaim(value, boundary) for value in text)
-    for clause in re.split(
-        r"[，,。；;!\n]|(?<!\d)(?<!\bFig)(?<!\bFigs)(?<!\bvs)(?<!\bal)(?<!\bDr)(?<!\bNo)"
-        r"(?<!\be\.g)(?<!\bi\.e)\.(?!\d)(?=\s|$)|但是|然而|但|\bbut\b",
-        string(text),
-        flags=re.I,
-    ):
+    for clause in clauses(text):
         if re.search(
-            r"未提供|尚未|未验证|未开展|不涉及|并未|不是|不代表|不构成|不等于|并非|不能|未能|无法|未复现|"
+            r"未提供|尚未|未验证|未开展|未实施|未做|未进行|未执行|未运行|未采用|不属于|不视为|不在[^，,。；;!\n]{0,12}范围内|不涉及|并未|不是|不代表|不构成|不等于|并非|不能|未能|无法|未复现|"
+    r"不对|不作|不做|不宣称|不声称|不声明|未宣称|未声明|未取得|未获得|未获取|未拿到|未包含|不包含|不包括|不含有|不具备|不证明|不确认|不证实|不保证|不涵盖|无原始|无物理|无全量|无原|未见|未发现|不存在|未随包|无从|"
             r"缺少|缺失|没有|禁止|不得|仅限|非原作者|非物理|非全量|需另行获取|待补充|超出范围|是否|可能|尚待|仍待|"
             r"\b(?:no|not|never|cannot|missing|without|unavailable|absent|omitted|lacks|"
             r"limited to|only synthetic|cannot prove|not equivalent|"
@@ -224,12 +224,15 @@ def verify_attrs(payload, env, inv, runs, chunks, table, cross, errors):
         aid = a["attr_id"]
         refs = set(a["evidence_refs"])
         cats = [a["primary_category"], *arr(a.get("secondary_categories"))]
-        if aid in ids or len(string(a["explanation"])) < 8 or refs - set.union(*evidence):
-            errors.append(aid + " weak or invalid evidence")
+        bad_refs = sorted(refs - set.union(*evidence))
+        if aid in ids or len(string(a["explanation"])) < 8 or bad_refs:
+            detail = f" (invalid_refs={bad_refs[:5]})" if bad_refs else ""
+            errors.append(aid + " weak or invalid evidence" + detail)
         ids.add(aid)
         for cat in cats:
             if not refs & allowed.get(cat, set()):
-                errors.append(aid + " missing evidence " + cat)
+                sample = sorted(allowed.get(cat, set()))[:4]
+                errors.append(f"{aid} missing evidence {cat} (expected e.g. {sample})")
             if cat == "insufficient_paper_spec" and not (
                 string(a.get("missing_detail")) and string(a.get("search_scope"))
             ):
@@ -253,8 +256,8 @@ def claim_line(c):
 def check_text_numbers(text, table, errors):
     # Reject explicit scalar assertions attached to a measured metric, even in prose.
     reference = re.compile(
-        r"基线|阈值|自报|原文|论文(?:报告|表|中|给出)|表\s*\d+|"
-        r"\b(?:baseline|tolerance|table\s*\d+|paper reports?|published)\b", re.I
+        r"基线|阈值|自报|参考文献|参考区|书目|不采纳|忽略|标准输出|stdout|脚本(?:打印|报告|输出)|打印(?:的)?|输出(?:为|的)?|原文|论文(?:报告|表|中|给出)|表\s*\d+|"
+        r"\b(?:baseline|tolerance|stdout|self[-_ ]?reported|print(?:s|ed|ing)?|reported|reports?|output(?:s|ted)?|logs?|emits?|table\s*\d+|paper reports?|published|references)\b", re.I
     )
     measured = re.compile(
         r"实测|本次|本轮|运行结果|复算|测得|重跑|\b(?:our run|we measured|measured|observed|rerun|this run)\b", re.I
@@ -304,7 +307,7 @@ def check_text_numbers(text, table, errors):
 
 def same(x, y):
     if number(x) and number(y):
-        return abs(x - y) <= 1e-9
+        return math.isclose(float(x), float(y), rel_tol=1e-9, abs_tol=1e-9)
     return type(x) == type(y) and x == y
 
 
@@ -327,7 +330,9 @@ def verify_claims(payload, chunks, runs, errors):
             else:
                 valid = locate(chunks, anchor, q)
             if not valid:
-                errors.append(c["claim_id"] + " unverified quote " + anchor)
+                hit = next((ch for ch in chunks if ch.get("anchor") == anchor), None)
+                hint = f" (line text: {hit['text'][:80]})" if hit else ""
+                errors.append(c["claim_id"] + " unverified quote " + anchor + hint)
 
 
 def check_numbers(d, table, errors):
@@ -372,7 +377,11 @@ def evaluate(w, payload):
     agg = aggregate(runs["runs"])
     if agg != runs["aggregates"]:
         errors.append("aggregate drift")
-    table, cross = recompute_comparisons(plan, agg)
+    try:
+        table, cross = recompute_comparisons(plan, agg)
+    except ValueError as exc:
+        table, cross = [], []
+        errors.append(str(exc))
     overall = verdict(table)
     per = {m: verdict([x for x in table if x["method_id"] == m]) for m in agg}
     err = check_schema(payload, "verification_report")
@@ -390,15 +399,37 @@ def evaluate(w, payload):
         check_numbers(payload, table, errors)
         verify_attrs(payload, env, inv, runs, chunks, table, cross, errors)
         verify_claims(payload, chunks, runs, errors)
-    for text in [v.get("summary"), *[c.get("text") for c in rows(payload.get("claims"))]]:
+    text_diag = []
+    for label, text in [("summary", v.get("summary")), *[(c.get("claim_id") or "claim", c.get("text")) for c in rows(payload.get("claims"))]]:
+        before = len(errors)
         check_text_numbers(text, table, errors)
+        if len(errors) > before:
+            text_diag.append(f"{label}: {str(text)[:90]!r}")
+    def _find_overclaim_snippet(val):
+        if isinstance(val, dict):
+            for k, vv in val.items():
+                if k not in ("missing_declared_items", "forbidden_overclaims", "quotes", "citations", "sources", "paper_quote", "baseline_quote", "declared_quote", "code_quote"):
+                    hit = _find_overclaim_snippet(vv)
+                    if hit:
+                        return hit
+        elif isinstance(val, list):
+            for vv in val:
+                hit = _find_overclaim_snippet(vv)
+                if hit:
+                    return hit
+        elif isinstance(val, str):
+            for cl in clauses(val):
+                if overclaim(cl, inv[BOUND]):
+                    return cl.strip()[:80]
+        return ""
     for s in [
         v.get("summary"),
         *[c.get("text") for c in rows(payload.get("claims"))],
         obj(payload.get("contract_values")),
     ]:
         if overclaim(s, inv[BOUND]):
-            errors.append("boundary overclaim")
+            snip = _find_overclaim_snippet(s)
+            errors.append("boundary overclaim" + (f": {snip!r}" if snip else ""))
     return dict(
         **hashes,
         payload_sha256=signature(raw_payload),
@@ -411,8 +442,31 @@ def evaluate(w, payload):
         attributions=rows(payload.get("attributions")),
         uncertainty=arr(payload.get("uncertainty")),
         contract_values=obj(payload.get("contract_values")),
+        text_number_diagnostics=text_diag,
         blocking_issues=unique(errors),
     )
+
+
+def diff_fix_hint(msg):
+    text = str(msg)
+    for key, hint in [
+        ("placeholder", "删除 TODO/TBD/占位符，改为核实后的真实值"),
+        ("drift", "输入或上游产物已变更，从变更源头重跑对应脚本"),
+        ("fabricated", "measured_value 必须等于复算 aggregates 均值乘单位因子，不得借用数字"),
+        ("comparison mismatch", "comparisons 逐行对齐 verification_payload_skeleton.json 的机器复算值"),
+        ("overclaim", "删除越界断言或补全否定边界；不得宣称原作者代码/物理实验/全量 PMLB"),
+        ("unverified quote", "用 inspect_repro.py 分页核对非参考区锚点与逐字引句"),
+        ("missing attribution", "attributions.covers 覆盖每个失败/不可比/自报失真/显著横向差异"),
+        ("weak or invalid evidence", "evidence_refs 中 implementation_detail_diff 用 path:line（无 :p1:l），或使用 Pxx/Exx/Dxx/asset_id；见 error_details 中 invalid_refs"),
+        ("missing evidence", "按归因类别绑定对应证据集合（见 error_details 推荐示例）"),
+        ("verdict contradiction", "采用机器复算的 overall_verdict 与 method_verdicts"),
+        ("unknown strength", "kind=unknown 时 strength 只能为 low"),
+        ("claim coverage", "claims 覆盖六类 category 各一条"),
+        ("no search log", "insufficient_paper_spec 须补 missing_detail 与 search_scope"),
+    ]:
+        if key in text:
+            return hint
+    return "按 blocking_details 逐项修复后重跑 diff_and_attribution.py"
 
 
 def main(a):
@@ -423,6 +477,16 @@ def main(a):
     write(w / "payload_source.json", dict(path=str(a.payload.resolve())))
     write(w / DIFF, audit)
     errors = audit[BLOCK]
+    acc = ErrorAccumulator("diff_and_attribution")
+    for msg in errors:
+        hint = diff_fix_hint(msg)
+        if "fabricated metric in text" in str(msg) and audit.get("text_number_diagnostics"):
+            hint += " | 命中文本: " + "; ".join(audit["text_number_diagnostics"][:3])
+        acc.add("DIFF_BLOCKED", str(msg), path="$", fix_hint=hint)
+    if errors:
+        write(w / "blocking_issues.json", acc.to_dict())
+    else:
+        (w / "blocking_issues.json").unlink(missing_ok=True)
     write(
         w / "verified_verification_snippet.md",
         "\n".join(claim_line(c) for c in audit["claims"]) if not errors else "Pending verification",
@@ -438,7 +502,8 @@ def main(a):
                 advisory_issues=[],
                 next_actions=["核对引句、归因证据与实测值后重跑 diff_and_attribution.py"],
                 blocking_details=errors,
-                fix_hints=["占位符须替换为核实值", "失败运行不得填零或借用数字", "不得修改基线以求通过"],
+                error_details=acc.errors,
+                fix_hints=acc.fix_hints() or ["占位符须替换为核实值", "失败运行不得填零或借用数字", "不得修改基线以求通过"],
                 timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             ),
         )
@@ -458,6 +523,7 @@ def main(a):
             comparisons_count=len(audit["comparisons"]),
             blocking_count=len(errors),
             blocking_details=details,
+            fix_hints=acc.fix_hints(),
             offset=getattr(a, "offset", 0),
             next_offset=next_offset,
             has_more=has_more,

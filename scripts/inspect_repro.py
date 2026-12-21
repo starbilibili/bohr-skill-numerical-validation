@@ -69,12 +69,18 @@ def inspect(a):
             found += inv[MISSING]
         if a.params:
             found += [x for x in inv["assets"] if "defaults" in x]
-        if not (a.params or a.missing) or a.tables or a.code or a.paper_search or a.paper_regex:
+        if not (a.params or a.missing) or a.tables or a.code or a.paper_search or a.paper_regex or a.paper:
             for c in readlines(w / "chunks.jsonl"):
                 if c["in_references"] and not a.include_references:
                     continue
+                if a.paper and c["kind"] != "paper_or_supplement":
+                    continue
+                if isinstance(a.paper, str) and a.paper not in ("__ALL__", "True", "1"):
+                    if c["path"] != a.paper and not c["path"].endswith("/" + a.paper):
+                        continue
                 if a.code:
-                    if c["path"] != a.code.split("@")[0]:
+                    target_code = a.code.split("@")[0]
+                    if c["path"] != target_code and not c["path"].endswith("/" + target_code):
                         continue
                 elif a.tables:
                     if c["kind"] != "dataset_or_baseline_table" and not re.search(r"Table|表|\|", c["text"]):
@@ -144,6 +150,7 @@ if __name__ == "__main__":
     p = parser()
     for flag in ["params", "missing", "tables", "include-references", "summary"]:
         p.add_argument("--" + flag, action="store_true")
+    p.add_argument("--paper", nargs="?", const="__ALL__", default=None)
     p.add_argument("--paper-search")
     p.add_argument("--paper-regex", "--regex")
     p.add_argument("--page", type=int)

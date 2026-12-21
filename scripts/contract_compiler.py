@@ -16,15 +16,20 @@ from common import (
     PLAN,
     RUN,
     TraceLogger,
+    RESULT_HARD_MAX_BYTES,
     bounded_print,
     compact,
     compact_anchors,
+    compact_result_to_budget,
     csv_text,
     dump,
     get_contract,
+    result_serialized_bytes,
     hashfile,
     load,
     make_brief,
+    md_bullets,
+    md_table,
     obj,
     page_items,
     parser,
@@ -52,30 +57,69 @@ def csvs(env, d):
     }
 
 
-def table(rows, fields):
+def table(rows, fields, max_rows=6):
+    all_rows = list(rows or [])
+    if not all_rows:
+        return "_无_"
+    shown = all_rows[:max_rows]
     keys = fields.split()
 
     def cell(x):
         return compact_anchors(str(x)).replace("|", "\\|").replace("\n", " ")
 
-    return "\n".join(
-        [
-            "| " + " | ".join(keys) + " |",
-            "|" + "---|" * len(keys),
-            *["| " + " | ".join(cell(r.get(k, "")) for k in keys) + " |" for r in rows],
+    out_lines = [
+        "| " + " | ".join(keys) + " |",
+        "|" + "---|" * len(keys),
+        *["| " + " | ".join(cell(r.get(k, "")) for k in keys) + " |" for r in shown],
+    ]
+    if len(all_rows) > max_rows:
+        out_lines.append(f"_(Truncated to {max_rows}/{len(all_rows)} rows; full data in result.json / _index/result_full.json)_")
+    return "\n".join(out_lines)
+
+
+def _auto_draft_synthesis(base):
+    v = base["reproducibility_verdict"]
+    m_verdicts = ", ".join(f"{m}={s}" for m, s in (v.get("method_verdicts") or {}).items())
+    conflicts = [p["param_id"] + ":" + p["name"] + "(" + str(p.get("conflict_status")) + ")"
+                 for p in base.get("param_alignment") or [] if p.get("conflict_status") not in ("aligned", None, "")]
+    mismatches = [
+        f"{r['method_id']}({r['run_id']}) self-reported vs recomputed mismatch: {r.get('mismatch_details')}"
+        for r in base.get("method_runs") or [] if r.get("self_reported_vs_recomputed_mismatch")
+    ]
+    def _cap(items, lim=8):
+        if not items:
+            return "无"
+        head = "; ".join(items[:lim])
+        return head + (f" ... (+{len(items) - lim} more)" if len(items) > lim else "")
+
+    lines = [
+        f"本验算基于供给材料执行（参考区文献仅作背景，不采纳为实测结论）：总体判定 `{v.get('overall_verdict')}`。",
+        "方法级判定：" + _cap([f"{m}={s}" for m, s in (v.get("method_verdicts") or {}).items()], 10) + "。",
+        "参数冲突项：" + _cap(conflicts, 8) + "。",
+        "自报与独立复算偏差：" + _cap(mismatches, 8) + "。",
+    ]
+    if base.get("convergence_summary"):
+        conv_items = [
+            f"{c['method_id']}({c['param']}) mean_order={c.get('mean_order')}"
+            for c in base["convergence_summary"]
         ]
-    )
+        lines.append("网格收敛阶摘要：" + _cap(conv_items, 8) + "。")
+    return "\n".join(lines)
 
 
 def format_report(base, draft, append):
     b = base
     v = b["reproducibility_verdict"]
+    effective_draft = draft if str(draft).strip() else _auto_draft_synthesis(b)
     parts = [
         "# 数值方法验算 · " + str(b["case_id"]),
         "## 1. 范围和来源",
         str(v["summary"]),
-        draft,
-        dump(b[BOUND]),
+        effective_draft,
+        md_bullets(
+            [f"{k}: {val}" for k, val in b[BOUND].items() if k != "forbidden_overclaims"]
+            + ["forbidden_overclaims: " + ", ".join(b[BOUND].get("forbidden_overclaims") or [])]
+        ),
         table(b["inventory_summary"], "asset_id kind sha256 status"),
         table(b[MISSING], "item_id name_or_ref declared_in_anchor impact_on_reproducibility"),
         "## 2. 环境",
@@ -93,7 +137,7 @@ def format_report(base, draft, append):
         "~~~mermaid",
         "flowchart LR",
     ]
-    for i, (mid, state) in enumerate(v["method_verdicts"].items()):
+    for i, (mid, state) in enumerate(list(v["method_verdicts"].items())[:12]):
         ids = ",".join(x["param_id"] for x in b["param_alignment"] if mid in x["target_methods"])
         parts.append(f'  P{i}["{ids}"] --> M{i}["{mid}"] --> V{i}["{state}"]')
     parts += [
@@ -148,6 +192,7 @@ def material(inv, env, r, d, notes):
             dict(path=x["path"], asset_id=x["asset_id"], sha256=x["sha256"]) for x in inv["assets"]
         ],
         uncertainty=d["uncertainty"] + notes,
+        **({"convergence_summary": r["convergence_summary"]} if r.get("convergence_summary") else {}),
         change_records=[
             "Inventory checkpoint",
             "Reviewed frozen plan and run artifacts",
@@ -211,8 +256,23 @@ def main(a):
         stage="compiled_pending",
         partial_diag_hint=bool(errors),
     )
+    full_result = copy.deepcopy(result)
+    result, did_compact = compact_result_to_budget(result, schema, max_bytes=RESULT_HARD_MAX_BYTES)
+    full_bytes = result_serialized_bytes(full_result)
+    pending = copy.deepcopy(result)
+    set_status(pending, schema, True)
+    if result_serialized_bytes(pending) > RESULT_HARD_MAX_BYTES:
+        pending, _ = compact_result_to_budget(pending, schema, max_bytes=RESULT_HARD_MAX_BYTES)
+    if did_compact or full_bytes > RESULT_HARD_MAX_BYTES:
+        full_pending = copy.deepcopy(full_result)
+        set_status(full_pending, schema, True)
+        write(o / "_index" / "result_full.json", full_pending)
     candidate = dict(
         result=result,
+        full_result=full_result if (did_compact or full_bytes > RESULT_HARD_MAX_BYTES) else None,
+        compacted=did_compact,
+        full_result_bytes=full_bytes,
+        result_bytes=result_serialized_bytes(pending),
         report=report,
         brief=brief,
         projection=projection,
@@ -223,8 +283,6 @@ def main(a):
         **fingerprints(w, inv),
     )
     write(w / "candidate.json", candidate)
-    pending = copy.deepcopy(result)
-    set_status(pending, schema, True)
     write(o / "result.json", pending)
     for k, v in {**csvs(env, d), REPORT: report, BRIEF: brief}.items():
         write(o / k, v)

@@ -1,3 +1,4 @@
+import math
 import os
 import platform
 import re
@@ -13,6 +14,7 @@ from common import (
     PLAN,
     POL,
     TAX,
+    ErrorAccumulator,
     TraceLogger,
     arr,
     bounded_print,
@@ -64,7 +66,7 @@ def capture_env_snapshot():
 def compare_env(d, plan):
     declared = obj(plan.get("declared_environment")).copy()
     declared.update(obj(declared.pop("packages", None)))
-    d["seeds"] = {m["method_id"]: m.get("seeds") or [0] for m in plan["methods"]}
+    d["seeds"] = {m.get("method_id"): m.get("seeds") or [0] for m in rows(plan.get("methods"))}
     out = []
     for i, k in enumerate(sorted(set(d) | set(declared))):
         x = declared.get(k)
@@ -77,7 +79,7 @@ def compare_env(d, plan):
             else "missing_dependency"
             if y in ("not_installed", None)
             else "match"
-            if x == y or k == "seed" and y == [x]
+            if x == y or (k == "seed" and y == [x]) or (isinstance(x, str) and isinstance(y, str) and y.startswith(x.strip() + "."))
             else "hardware_mismatch"
             if k in ("hardware", "cpu_count", "architecture")
             else "version_mismatch"
@@ -90,13 +92,43 @@ def per(v, mid):
     return v.get(mid) if isinstance(v, dict) else v
 
 
+def _extract_numeric_tokens(text):
+    norm = normalize(text).replace(",", "")
+    vals = []
+    for m in re.finditer(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:\\times|\*|x)?\s*10\s*\^\s*\{?\s*([-+]?\d+)\s*\}?", norm, re.I):
+        try:
+            vals.append(float(m.group(1)) * (10.0 ** int(m.group(2))))
+        except (ValueError, OverflowError):
+            pass
+    for m in re.finditer(r"(?<![\w.])10\s*\^\s*\{?\s*([-+]?\d+)\s*\}?", norm):
+        try:
+            vals.append(10.0 ** int(m.group(1)))
+        except (ValueError, OverflowError):
+            pass
+    for m in re.finditer(r"(?<![\w.])([-+]?\d+(?:\.\d+)?)\s*/\s*([-+]?\d+(?:\.\d+)?)(?![\w.])", norm):
+        try:
+            den = float(m.group(2))
+            if den:
+                vals.append(float(m.group(1)) / den)
+        except (ValueError, ZeroDivisionError):
+            pass
+    for m in re.finditer(r"(?<![\w.])([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)\s*(%)?", norm):
+        try:
+            v = float(m.group(1))
+            vals.append(v)
+            if m.group(2):
+                vals.append(v * 0.01)
+        except (ValueError, OverflowError):
+            pass
+    return vals
+
+
 def contains_value(val, text):
     if number(val):
         return any(
-            float(x) == val
-            for x in re.findall(
-                r"(?<![\w.])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?", normalize(text)
-            )
+            math.isclose(x, float(val), rel_tol=1e-4, abs_tol=1e-9)
+            for x in _extract_numeric_tokens(text)
+            if math.isfinite(x)
         )
     return str(val).lower() in text.lower()
 
@@ -111,28 +143,29 @@ def matches_default(value, known):
 
 def alignment(plan, inv, chunks, err):
     assets = {a["asset_id"]: a for a in inv["assets"] if a["kind"] == METHOD}
-    methods = {m["method_id"]: m for m in plan["methods"]}
+    method_rows = rows(plan.get("methods"))
+    methods = {m.get("method_id"): m for m in method_rows}
     unplanned = {a["asset_id"] for a in assets.values() if a.get("declared_method")} - {
-        m["asset_id"] for m in methods.values()
+        m.get("asset_id") for m in methods.values()
     }
     if unplanned:
         err.append("missing planned methods " + str(sorted(unplanned)))
-    if len(methods) != len(plan["methods"]):
+    if len(methods) != len(method_rows):
         err.append("duplicate method")
     for mid, m in methods.items():
-        if m["asset_id"] not in assets:
-            err.append("unknown method " + mid)
-        if m["runner_mode"] == "python_callable" and not string(m.get("entrypoint")).isidentifier():
-            err.append("missing callable " + mid)
+        if m.get("asset_id") not in assets:
+            err.append("unknown method " + str(mid))
+        if m.get("runner_mode") == "python_callable" and not string(m.get("entrypoint")).isidentifier():
+            err.append("missing callable " + str(mid))
         seeds = arr(m.get("seeds"))
         if len(set(seeds)) != len(seeds) or any(type(x) != int or not 0 <= x < 2**32 for x in seeds):
             err.append("invalid seeds")
     seen = set()
     bindings = set()
-    for p in plan["parameters"]:
-        pid = p["param_id"]
-        name = p["name"]
-        how = p["source_classification"]
+    for index, p in enumerate(rows(plan.get("parameters"))):
+        pid = p.get("param_id") or f"parameters[{index}]"
+        name = p.get("name") or ""
+        how = p.get("source_classification") or ""
         why = string(p.get("override_rationale"))
         paper = p.get("paper_value")
         if pid in seen:
@@ -142,17 +175,17 @@ def alignment(plan, inv, chunks, err):
             if (
                 paper is None
                 or not locate(chunks, p.get("paper_anchor"), p.get("paper_quote"), [PAPER])
-                or not contains_value(paper, p["paper_quote"])
+                or not contains_value(paper, string(p.get("paper_quote")))
             ):
                 err.append(pid + " unverified paper_quote")
         elif how == "inferred_from_code":
-            if p.get("paper_quote") or not locate(
-                chunks, p.get("code_anchor"), p.get("code_quote"), [METHOD]
-            ):
-                err.append(pid + " invalid code evidence")
+            if p.get("paper_quote"):
+                err.append(pid + " invalid code evidence: inferred_from_code requires empty paper_quote (use explicit_in_paper if paper declares value)")
+            elif not locate(chunks, p.get("code_anchor"), p.get("code_quote"), [METHOD]):
+                err.append(pid + " invalid code evidence: code_anchor/code_quote mismatch")
         elif not why:
             err.append(pid + " missing override_rationale")
-        for mid in p["target_methods"]:
+        for mid in arr(p.get("target_methods")):
             if mid not in methods:
                 err.append(pid + " unknown target")
                 continue
@@ -160,18 +193,22 @@ def alignment(plan, inv, chunks, err):
                 err.append(pid + " conflicting bindings")
             bindings.add((name, mid))
             m = methods[mid]
-            item = assets.get(m["asset_id"], {})
-            actual = per(p["actual_run_value"], mid)
-            default = per(p["code_default_value"], mid)
-            flag = p["conflict_status"]
+            item = assets.get(m.get("asset_id"), {})
+            actual = per(p.get("actual_run_value"), mid)
+            default = per(p.get("code_default_value"), mid)
+            flag = p.get("conflict_status") or ""
             if actual is None:
                 err.append(pid + " missing actual")
-            if paper is not None and actual != paper and not (why and flag in TAX["conflicts"][2:4]):
+            def _same_v(a, b):
+                if number(a) and number(b):
+                    return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-12)
+                return a == b
+            if paper is not None and not _same_v(actual, paper) and not (why and flag in TAX["conflicts"][2:4]):
                 err.append(pid + " silent_param_substitution")
             if (
                 paper is not None
                 and default is not None
-                and default != paper
+                and not _same_v(default, paper)
                 and flag not in TAX["conflicts"][1:4]
             ):
                 err.append(pid + " paper_vs_code_default_mismatch")
@@ -180,7 +217,7 @@ def alignment(plan, inv, chunks, err):
                 err.append(pid + " unverified inferred value")
             if known and not matches_default(default, known):
                 err.append(pid + " wrong code default")
-            if how == "inferred_from_code" and not p["code_anchor"].startswith(
+            if how == "inferred_from_code" and not string(p.get("code_anchor")).startswith(
                 item.get("path", "") + ":"
             ):
                 err.append(pid + " wrong code source")
@@ -188,7 +225,7 @@ def alignment(plan, inv, chunks, err):
             args = arr(m.get("args"))
             kw = obj(m.get("kwargs"))
             flagname = string(p.get("cli_flag")) or "--" + name.replace("_", "-")
-            if m["runner_mode"] == "python_callable":
+            if m.get("runner_mode") == "python_callable":
                 bound = kw.get(name, default if known else None)
             else:
                 found = [
@@ -201,17 +238,25 @@ def alignment(plan, inv, chunks, err):
                     bound = val
             if name == "seed" and bound is None and (m.get("seeds") or [0]) == [actual]:
                 bound = actual
-            if bound != val and str(bound) != str(actual):
+            def _bound_eq(bval, aval):
+                if bval == val or str(bval) == str(aval):
+                    return True
+                try:
+                    fb, fa = float(bval), float(aval)
+                    return math.isfinite(fb) and math.isfinite(fa) and math.isclose(fb, fa, rel_tol=1e-9, abs_tol=1e-12)
+                except (TypeError, ValueError):
+                    return False
+            if not _bound_eq(bound, actual):
                 err.append(pid + " silent_param_substitution in invocation " + mid)
     seen = set()
     try:
         case = obj(load(inv["case_path"]))
     except Exception:
         case = {}
-    for t in plan["tolerance_contract"]:
-        b = t["baseline_value"]
-        rule = t["comparison_rule"]
-        metric = t["metric_id"]
+    for t in rows(plan.get("tolerance_contract")):
+        b = t.get("baseline_value")
+        rule = t.get("comparison_rule") or ""
+        metric = t.get("metric_id") or ""
         for given in rows(case.get("tolerance_contract")):
             if given.get("metric_id") == metric and given.get("target_methods") == t.get(
                 "target_methods"
@@ -231,7 +276,7 @@ def alignment(plan, inv, chunks, err):
                 and locate(
                     chunks, t.get("baseline_anchor"), t.get("baseline_quote"), [PAPER, DATA, "task"]
                 )
-                and all(contains_value(x, t["baseline_quote"]) for x in vals)
+                and all(contains_value(x, string(t.get("baseline_quote"))) for x in vals)
             ):
                 err.append(metric + " invalid baseline evidence")
         for key in ("abs_tol", "rel_tol"):
@@ -294,16 +339,31 @@ def normalize_skeleton_params(raw_plan, plan, advisory):
 def fix_hints_for(errors):
     hints = []
     for err in errors[:10]:
+        err = str(err)
         if "placeholder" in err:
             hints.append("删除 TODO/TBD/占位符，改为核实后的真实值或删除该可选槽")
         elif "paper_quote" in err or "baseline evidence" in err:
             hints.append("用 inspect_repro.py 翻页核对非参考区原文锚点与逐字引句")
         elif "silent_param_substitution" in err:
             hints.append("args/kwargs 用 {param:名称} 绑定，勿硬编码偏离值")
-        elif "code default" in err or "code evidence" in err or "code source" in err:
+        elif "code evidence" in err:
+            hints.append("inferred_from_code 须清空 paper_quote（若论文有声明请改用 explicit_in_paper + paper_vs_code_conflict_tested）并核对 code_anchor/code_quote")
+        elif "code default" in err or "code source" in err:
             hints.append("对照 run_plan_skeleton.json 的 code_anchor/code_quote 真实源码行")
         elif "protocol" in err:
             hints.append("容差字段不得违背 case.json 给定协议")
+        elif "missing actual" in err:
+            hints.append("为每个参数填写 actual_run_value（可按方法分列 dict）")
+        elif "invalid seeds" in err:
+            hints.append("seeds 须为不重复的非负整数列表")
+        elif "missing planned methods" in err or "unknown method" in err:
+            hints.append("methods 覆盖全部声明候选方法并引用真实 asset_id")
+        elif "invalid abs_tol" in err or "invalid rel_tol" in err:
+            hints.append("容差阈值须为正数且与 comparison_rule 匹配")
+        elif "missing override_rationale" in err:
+            hints.append("override 参数须写明授权与敏感性目的")
+        elif "expected" in err or "missing" in err or "unexpected" in err:
+            hints.append("按 schemas/run_plan.schema.json 补齐缺失字段并修正类型")
     return unique(hints) or ["按 blocking_details 逐项修复后重跑本审计"]
 
 
@@ -320,12 +380,20 @@ def audit(a):
     skipped = normalize_skeleton_params(raw_plan, plan, advisory)
     err += check_schema(plan, "run_plan")
     d = capture_env_snapshot()
-    if not err:
+    try:
         alignment(plan, inv, readlines(w / "chunks.jsonl"), err)
+    except Exception as exc:
+        err.append("alignment incomplete: " + type(exc).__name__ + " " + str(exc)[:160])
+    try:
+        env_comparison = compare_env(d, plan)
+    except Exception as exc:
+        env_comparison = []
+        err.append("env comparison incomplete: " + type(exc).__name__ + " " + str(exc)[:160])
+    err = unique(err)
     h = spec_hash(plan)
     data = dict(
         environment_snapshot=d,
-        env_comparison=compare_env(d, plan) if not err else [],
+        env_comparison=env_comparison,
         param_alignment=plan.get("parameters") or [],
         param_spec_sha256=h,
         inventory_sha256=hashfile(w / INV),
@@ -333,6 +401,13 @@ def audit(a):
         advisory_issues=advisory,
     )
     write(w / ENV, data)
+    acc = ErrorAccumulator("param_and_env_auditor")
+    for msg in err:
+        acc.add("PLAN_BLOCKED", str(msg), path="$", fix_hint=fix_hints_for([msg])[0])
+    if err:
+        write(w / "blocking_issues.json", acc.to_dict())
+    else:
+        (w / "blocking_issues.json").unlink(missing_ok=True)
     if not err:
         write(w / PLAN, plan)
         write(
@@ -356,6 +431,7 @@ def audit(a):
                 advisory_issues=advisory,
                 next_actions=["按 fix_hints 修复 run_plan.json 后重跑 param_and_env_auditor.py"],
                 blocking_details=err,
+                error_details=acc.errors,
                 fix_hints=fix_hints_for(err),
                 timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             ),

@@ -25,13 +25,17 @@ from common import (
     write,
 )
 from method_runner import sandbox_safety_check
-from repro_inventory import scan
+from method_runner import probe_bwrap
+from diff_and_attribution import overclaim
+from repro_inventory import boundaries, scan
+from common import estimate_tokens
 
 
 def check_skill(root):
     text = (root / "SKILL.md").read_text()
+    raw = (root / "SKILL.md").read_bytes()
+    assert len(raw) <= 7000, len(raw)
     lines = text.splitlines()
-    assert 185 <= len(lines) <= 220, len(lines)
     assert lines[0] == "---" and lines[1] == "name: numerical-paper-validation"
     assert lines[2].startswith('description: "') and lines[2].endswith('"')
     assert ": " not in lines[2][len('description: "'):-1]
@@ -39,22 +43,33 @@ def check_skill(root):
     assert lines[3] == "---"
     assert "16384" not in text and "16,384" not in text
     assert not re.search(r"(?m)^\s*cd\s", text)
-    assert "set -e" not in text and "set -euo" not in text
+    assert not re.search(r"(?m)^\s*set\s+-[euo]", text)
     assert not re.search(r"\bcat\s", text)
     assert not re.search(r'\|\|\s*S="\$\(pwd\)"', text)
+    assert "Invalid SKILL_DIR" not in text
+    assert "PYTHONDONTWRITEBYTECODE" not in text
+    assert "--bootstrap" not in text and "--emit-skeleton" not in text
+    assert 150 <= len(lines) <= 185, len(lines)
+    assert len(raw) <= 6950, len(raw)
+    assert estimate_tokens(text) < 3000, estimate_tokens(text)
     blocks = re.findall(r"(?ms)^~~~sh\n(.*?)^~~~", text) + re.findall(
         r"(?ms)^```sh\n(.*?)^```", text
     )
     assert blocks
-    for block in blocks:
-        assert block.startswith("export PYTHONDONTWRITEBYTECODE=1\n"), block[:80]
-        assert 'S="${SKILL_DIR:-/skills/weekly-skill}"' in block
-        assert '[ -d "$S/scripts" ]' in block and "exit 2" in block
-        assert 'I="${INPUT_DIR:-/input}"' in block
-        assert 'W="${WORK_DIR:-/app/work}"' in block
-        assert 'O="${OUTPUT_DIR:-/app/output}"' in block
-        assert 'mkdir -p "$W" "$O"' in block
-    for term in ["4096", "< 3000 tokens", "contract_compiler.py", "/app/output/", "7 章"]:
+    assert "SKILL.md" in blocks[0] and "I=\"${I:-${INPUT_DIR:-/input}}\"" in blocks[0]
+    header = (
+        'S="${S:-${SKILL_DIR:-/skills/weekly-skill}}" I="${I:-${INPUT_DIR:-/input}}" '
+        'W="${W:-${WORK_DIR:-/app/work}}" O="${O:-${OUTPUT_DIR:-/app/output}}"; export S I W O; R="$S/scripts/runner.py"'
+    )
+    for block in blocks[1:]:
+        assert block.splitlines()[0] == header, block[:80]
+    for term in ["bwrap", "subprocess_isolated", "72,000 B", "apply_patch", "low` | `moderate` | `high"]:
+        assert term in text, term
+    for cmd in ["bootstrap", "inventory", "inspect", "plan", "execute", "reconcile",
+                "compile", "audit", "status", "run-auto"]:
+        assert cmd in text, cmd
+    assert "--resume-from" in text and "--rollback-to" in text
+    for term in ["4096", "< 3000 tokens", "runner.py", "/app/output/", "7 章"]:
         assert term in text, term
 
 
@@ -76,7 +91,7 @@ def package(root, td, strict=False):
     )
     files = [p for p in paths if p.is_file()]
     github = root / "GITHUB_URL.txt"
-    assert len(files) == 38 + int(github.is_file()), len(files)
+    assert len(files) == 45 + int(github.is_file()), len(files)
     size = 0
     banned = [
         "/Us" + "ers/",
@@ -89,7 +104,9 @@ def package(root, td, strict=False):
     for i, p in enumerate(files):
         b = p.read_bytes()
         size += len(b)
-        assert p.suffix in (".md", ".py", ".json", ".txt", ".yaml", ".csv") or p.name == "LICENSE", p
+        assert p.suffix in (
+            ".md", ".py", ".json", ".txt", ".yaml", ".yml", ".csv", ".bib", ".tex"
+        ) or p.name == "LICENSE", p
         assert len(b) <= 500000 and b"\0" not in b, p
         s = b.decode("utf8")
         assert not any(x in s for x in banned), p
@@ -251,6 +268,78 @@ def v2_probes(td):
     return "v2-probes ok"
 
 
+def card_a_probes(td):
+    base = mkdir(td / "card_a")
+    work, out = base / "work", base / "output"
+    case_dir = ROOT / "examples/minimal_case"
+    replay = load(ROOT / "examples/minimal_case_replay.json")
+    for name in ("run_plan", "verification_payload"):
+        write(work / (name + ".json"), replay[name])
+    write(work / "draft.md", replay["draft"])
+    runner = ROOT / "scripts/runner.py"
+
+    def run(*args, expect=0):
+        proc = subprocess.run(
+            [sys.executable, "-B", runner, *map(str, args)],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert proc.returncode == expect, (args, proc.stdout[-400:], proc.stderr[-400:])
+        assert len(proc.stdout) <= 3200, (args, len(proc.stdout))
+        return proc.stdout
+
+    run("run-auto", "--work", work, "--input", case_dir, "--output", out)
+    assert load(out / "result.json")["status"] == "complete"
+    diag = load(work / "partial_diagnostics.json")
+    assert diag["status"] == diag["internal_status"] == "complete"
+    assert diag["stage"] == "complete" and diag["uncomputed_required_fields"] == []
+    brief = (out / "final_reply_brief.md").read_text()
+    assert brief and len(brief) <= 1100 and estimate_tokens(brief) <= 400
+    assert "dump(" not in (out / "repro_report.md").read_text()
+    assert "dump(" not in (work / "inventory_digest.md").read_text()
+    assert not list(out.glob("*.jsonl"))
+    run("audit", "--work", work)
+    assert load(out / "result.json")["status"] == "complete"
+    assert (out / "final_reply_brief.md").read_text()
+    run("inspect", "--work", work, "--summary")
+    run("inspect", "--work", work, "--task", "--case")
+    run("status", "--work", work)
+    run("run-auto", "--work", work, "--input", case_dir, "--output", out,
+        "--resume-from", "compile")
+    assert load(out / "result.json")["status"] == "complete"
+    bad = json.loads(json.dumps(replay["run_plan"]))
+    bad["parameters"][0]["paper_value"] = "TODO"
+    bad["parameters"][1]["paper_value"] = "TBD"
+    write(work / "bad_plan.json", bad)
+    run("plan", "--work", work, "--plan", work / "bad_plan.json", expect=2)
+    issues = load(work / "blocking_issues.json")
+    assert issues["error_count"] >= 2 and issues["fix_hints"]
+    assert all(e.get("fix_hint") for e in issues["error_details"])
+    stub_dir = mkdir(td / "bwrap_stub")
+    stub = stub_dir / "bwrap"
+    write(stub, "#!/bin/sh\nsleep 10\n")
+    stub.chmod(0o755)
+    old_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = str(stub_dir) + os.pathsep + old_path
+    try:
+        cmd, reason = probe_bwrap()
+    finally:
+        os.environ["PATH"] = old_path
+    assert cmd == [] and reason and "TimeoutExpired" in reason, reason
+    missing, boundary = boundaries(
+        [("paper.md:1", "synthetic grid only")], [],
+        case_missing=("Original Repository", "original repository",
+                      "Original Physical Experiment Data"),
+    )
+    names = {x["name_or_ref"].lower() for x in missing}
+    assert names == {"original repository", "original physical experiment data"}, names
+    assert not overclaim("makes no claim about X, or a physical experiment", boundary)
+    assert overclaim(
+        "We reproduced original author code, but have not tested physical experiments",
+        boundary,
+    )
+    return "card-a-probes ok"
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--stdlib-only", action="store_true")
@@ -261,6 +350,7 @@ def main():
         files, size = package(ROOT, td, a.strict_github)
         probes(td, a.stdlib_only)
         v2_probes(td)
+        card_a_probes(td)
         demo = ROOT / "examples/run_minimal_demo.py"
         env_default = dict(os.environ)
         env_default.pop("S8_STDLIB_ONLY", None)

@@ -14,11 +14,16 @@ from common import (
     MISSING,
     PLAN,
     RUN,
+    RESULT_HARD_MAX_BYTES,
     TraceLogger,
     bounded_print,
+    compact_result_to_budget,
+    contract_view,
     downgrade,
     get_contract,
+    has_placeholder,
     hashfile,
+    result_serialized_bytes,
     load,
     lock_errors,
     make_brief,
@@ -47,6 +52,29 @@ from contract_compiler import (
 from diff_and_attribution import check_text_numbers, claim_line, evaluate, overclaim
 from method_runner import parse_outputs
 from repro_inventory import scan
+
+
+def compose_brief(inv, result, schema, checks, stage, verdict, comparisons,
+                  attributions, backends, uncertainty):
+    view = contract_view(schema)
+    strict_omitted = view.get("additionalProperties") is False and "status" not in obj(
+        view.get("properties")
+    )
+    return make_brief(
+        inv.get("case_id") or result.get("case_id") or "unknown",
+        result.get("status") or ("partial" if stage == "gate_failed" else "complete"),
+        strict_omitted_status=strict_omitted,
+        boundary=inv.get(BOUND),
+        verdict=verdict,
+        comparisons=comparisons,
+        attributions=attributions,
+        gates=checks,
+        sandbox_backends=backends,
+        missing_items=inv.get(MISSING) or (),
+        uncertainty=uncertainty,
+        stage=stage,
+        partial_diag_hint=stage != "final",
+    )
 
 
 def check(a, c, schema, checks):
@@ -85,18 +113,28 @@ def check(a, c, schema, checks):
 
     def locks():
         errors = lock_errors(w)
-        check_text_numbers(c["draft"], d["comparisons"], errors)
+        draft_errs = []
+        check_text_numbers(c["draft"], d["comparisons"], draft_errs)
+        for de in draft_errs:
+            errors.append(f"{de} (in draft.md: tag baseline/stdout/references or omit raw draft.md)")
         if "boundary overclaim" in d[BLOCK]:
             errors.append("boundary overclaim")
         if any(x.get("param_spec_sha256") != spec_hash(p) for x in (c, r, env, d)):
             errors.append("param_spec_sha256 drift")
         if env["param_alignment"] != p["parameters"] or env[BLOCK]:
             errors.append("alignment")
-        if any(
-            overclaim(x, inv[BOUND])
-            for x in [c["draft"], c["brief"], d["contract_values"], *[m.get("text") for m in d["claims"]]]
-        ):
-            errors.append("boundary overclaim")
+        from common import clauses as _clauses
+        def _snip(val):
+            if isinstance(val, str):
+                for cl in _clauses(val):
+                    if overclaim(cl, inv[BOUND]):
+                        return cl.strip()[:80]
+            return ""
+        for label, item in [("draft", c["draft"]), ("brief", c["brief"]), ("contract_values", d["contract_values"]), *[(m.get("claim_id") or "claim", m.get("text")) for m in d["claims"]]]:
+            if overclaim(item, inv[BOUND]):
+                sn = _snip(item)
+                errors.append(f"boundary overclaim in {label}" + (f": {sn!r}" if sn else ""))
+                break
         if schema.get("additionalProperties") is not False and any(
             c["result"].get(k) != inv[k] for k in [BOUND, MISSING]
         ):
@@ -108,8 +146,12 @@ def check(a, c, schema, checks):
 
     def projection():
         errors = validate_against_contract(c["result"], schema, [])
-        if c["result"] != project(schema, base, d["contract_values"], c["projection"]):
+        projected = project(schema, base, d["contract_values"], c["projection"])
+        expected, _ = compact_result_to_budget(projected, schema, max_bytes=RESULT_HARD_MAX_BYTES)
+        if c["result"] != expected:
             errors.append("projection drift")
+        if result_serialized_bytes(c["result"]) > RESULT_HARD_MAX_BYTES:
+            errors.append("result.json exceeds 72000B budget")
         strict_no_case_id = schema.get("additionalProperties") is False and "case_id" not in obj(
             schema.get("properties")
         )
@@ -137,6 +179,9 @@ def check(a, c, schema, checks):
         text = (o / REPORT).read_text(encoding="utf8")
         if text != c["report"] or text != format_report(base, c["draft"], c["append"]):
             return ["report drift"]
+        ph = has_placeholder(c["draft"])
+        if ph:
+            return [f"draft placeholder rejected: {ph[2]}"]
         if any(len(ANCHOR.findall(line)) > 12 for line in text.splitlines()):
             return ["anchor overflow"]
         return [
@@ -205,9 +250,23 @@ def check(a, c, schema, checks):
         current = load(o / "result.json")
         pending = copy.deepcopy(c["result"])
         set_status(pending, schema, True)
+        if result_serialized_bytes(pending) > RESULT_HARD_MAX_BYTES:
+            pending, _ = compact_result_to_budget(pending, schema, max_bytes=RESULT_HARD_MAX_BYTES)
         if current not in [pending, c["result"]]:
             errors.append("result drift")
-        if not d["uncertainty"] or not c["brief"].strip() or (o / BRIEF).read_text() != c["brief"]:
+        expected_final = compose_brief(
+            inv, c["result"], schema, {str(i): [] for i in range(1, 9)}, "final",
+            d.get("reproducibility_verdict"), d.get("comparisons") or (),
+            d.get("attributions") or (),
+            unique([x.get("sandbox_backend") for x in r.get("runs") or []]),
+            d.get("uncertainty") or (),
+        )
+        brief_text = (o / BRIEF).read_text()
+        if (
+            not d["uncertainty"]
+            or not c["brief"].strip()
+            or brief_text not in (c["brief"], expected_final)
+        ):
             errors.append("uncertainty or brief")
         return unique(errors)
 
@@ -230,6 +289,11 @@ def main(a):
     except Exception as e:
         checks["8"] = [type(e).__name__ + " " + str(e)]
     errors = [f"Gate {n}: {msg}" for n, v in checks.items() for msg in v]
+    c_loaded = None
+    try:
+        c_loaded = load(w / "candidate.json")
+    except Exception:
+        c_loaded = None
     if errors:
         if not result:
             try:
@@ -242,54 +306,60 @@ def main(a):
                 result[k].append("blocking_issues " + str(errors))
             elif isinstance(result.get(k), str):
                 result[k] += " " + str(errors)
+        if result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
+            result, _ = compact_result_to_budget(result, schema, max_bytes=RESULT_HARD_MAX_BYTES)
     else:
         set_status(result, schema)
+        if result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
+            result, _ = compact_result_to_budget(result, schema, max_bytes=RESULT_HARD_MAX_BYTES)
+        if isinstance(c_loaded, dict) and c_loaded.get("full_result") is not None:
+            full_final = copy.deepcopy(c_loaded["full_result"])
+            set_status(full_final, schema)
+            write(o / "_index" / "result_full.json", full_final)
     write(o / "result.json", result)
     write(
         w / "gate_report.json",
         dict(gates=checks, blocking_issues=errors, status="partial" if errors else "complete"),
     )
-    if errors:
-        strict_omitted = schema.get("additionalProperties") is False and "status" not in obj(
-            schema.get("properties")
+    try:
+        d = load(w / DIFF)
+        r = load(w / RUN)
+        brief = compose_brief(
+            inv, result, schema, checks,
+            "gate_failed" if errors else "final",
+            d.get("reproducibility_verdict"), d.get("comparisons") or (),
+            d.get("attributions") or (),
+            unique([x.get("sandbox_backend") for x in r.get("runs") or []]),
+            d.get("uncertainty") or (),
         )
-        try:
-            d = load(w / DIFF)
-            r = load(w / RUN)
-            brief = make_brief(
-                inv.get("case_id") or result.get("case_id") or "unknown",
-                result.get("status") or "partial",
-                strict_omitted_status=strict_omitted,
-                boundary=inv.get(BOUND),
-                verdict=d.get("reproducibility_verdict"),
-                comparisons=d.get("comparisons") or (),
-                attributions=d.get("attributions") or (),
-                gates=checks,
-                sandbox_backends=unique(
-                    [x.get("sandbox_backend") for x in r.get("runs") or []]
-                ),
-                missing_items=inv.get(MISSING) or (),
-                uncertainty=d.get("uncertainty") or (),
-                stage="gate_failed",
-                partial_diag_hint=True,
-            )
-            write(o / BRIEF, brief)
-        except Exception:
-            pass
-        write_partial_diagnostics(
-            w,
-            dict(
-                case_id=inv.get("case_id") or result.get("case_id") or "unknown",
-                stage="gate_failed",
-                internal_status="partial",
-                blocking_issues=errors,
-                advisory_issues=[],
-                next_actions=["按首个失败门禁修复后重跑 contract_compiler.py 与 consistency_auditor.py"],
-                gates=checks,
-                result_keys=sorted(result),
-                timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        write(o / BRIEF, brief)
+    except Exception:
+        pass
+    uncomputed = [
+        k for k in (contract_view(schema).get("required") or [])
+        if result.get(k) is None
+    ]
+    complete = not errors and not uncomputed
+    write_partial_diagnostics(
+        w,
+        dict(
+            case_id=inv.get("case_id") or result.get("case_id") or "unknown",
+            status="complete" if complete else "partial",
+            internal_status="complete" if complete else "partial",
+            stage="complete" if complete else "gate_failed",
+            blocking_issues=errors,
+            advisory_issues=[],
+            uncomputed_required_fields=uncomputed,
+            next_actions=(
+                ["按 final_reply_brief.md 交付"]
+                if complete
+                else ["按首个失败门禁修复后重跑 contract_compiler.py 与 consistency_auditor.py"]
             ),
-        )
+            gates=checks,
+            result_keys=sorted(result),
+            timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        ),
+    )
     log = TraceLogger(w)
     try:
         log.log(
@@ -319,6 +389,8 @@ def main(a):
                 if errors else ["按 final_reply_brief.md 交付"]
             ),
             result_keys=sorted(result),
+            result_json_bytes=result_serialized_bytes(result),
+            compacted=bool(isinstance(c_loaded, dict) and c_loaded.get("compacted")),
             brief_path=str(o / BRIEF),
         ),
         getattr(a, "max_chars", 3500),
