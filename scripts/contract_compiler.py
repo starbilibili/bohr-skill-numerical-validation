@@ -177,15 +177,21 @@ def format_report(base, draft, append):
         v["overall_verdict"],
         *map(str, b["uncertainty"]),
     ]
+    claim_parts = []
     if append:
         for c in b["claims"]:
             try:
                 line = claim_line(c)
                 if line not in draft:
-                    parts.append(line)
+                    claim_parts.append(line)
             except (KeyError, TypeError):
                 continue
-    return _cap_tokens(compact("\n\n".join(parts)), max_tok=2900) + "\n"
+    claims_block = compact("\n\n".join(claim_parts))
+    claims_tok = estimate_tokens(claims_block) + 12 if claims_block else 0
+    body_budget = max(800, 2900 - claims_tok)
+    body = _cap_tokens(compact("\n\n".join(parts)), max_tok=body_budget)
+    full = body + ("\n\n" + claims_block if claims_block else "")
+    return full + "\n"
 
 
 def material(inv, env, r, d, notes):
