@@ -4,6 +4,7 @@ import sys
 import time
 from pathlib import Path
 
+from harness_core.bounded_io import estimate_tokens
 from common import (
     ADV,
     BLOCK,
@@ -65,7 +66,8 @@ def table(rows, fields, max_rows=6):
     keys = fields.split()
 
     def cell(x):
-        return compact_anchors(str(x)).replace("|", "\\|").replace("\n", " ")
+        s = compact_anchors(str(x)).replace("|", "\\|").replace("\n", " ")
+        return s if len(s) <= 160 else s[:157] + "..."
 
     out_lines = [
         "| " + " | ".join(keys) + " |",
@@ -75,6 +77,23 @@ def table(rows, fields, max_rows=6):
     if len(all_rows) > max_rows:
         out_lines.append(f"_(Truncated to {max_rows}/{len(all_rows)} rows; full data in result.json / _index/result_full.json)_")
     return "\n".join(out_lines)
+
+
+def _cap_tokens(text, max_tok=2800):
+    s = str(text or "")
+    if estimate_tokens(s) <= max_tok:
+        return s
+    lo, hi = 0, len(s)
+    note = "\n\n_(Truncated to <3000 tokens; full details in result.json / _index/result_full.json)_"
+    budget = max(128, max_tok - estimate_tokens(note) - 10)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_tokens(s[:mid]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    cut = s[:lo].rsplit("\n", 1)[0] if "\n" in s[:lo] else s[:lo]
+    return cut + note
 
 
 def _auto_draft_synthesis(base):
@@ -104,7 +123,7 @@ def _auto_draft_synthesis(base):
             for c in base["convergence_summary"]
         ]
         lines.append("网格收敛阶摘要：" + _cap(conv_items, 8) + "。")
-    return "\n".join(lines)
+    return _cap_tokens("\n".join(lines), max_tok=1200)
 
 
 def format_report(base, draft, append):
@@ -166,7 +185,7 @@ def format_report(base, draft, append):
                     parts.append(line)
             except (KeyError, TypeError):
                 continue
-    return compact("\n\n".join(parts)) + "\n"
+    return _cap_tokens(compact("\n\n".join(parts)), max_tok=2900) + "\n"
 
 
 def material(inv, env, r, d, notes):
