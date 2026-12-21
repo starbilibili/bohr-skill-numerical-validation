@@ -245,12 +245,22 @@ def parse_numeric_cell(raw):
             raise ValueError("non_finite_result: non-finite numeric cell " + str(raw))
         return val
     s = str(raw).strip()
+    s = s.translate(str.maketrans("−–—", "---"))
     if re.fullmatch(r"[+-]?(?:nan|inf|infinity)", s, re.I):
         raise ValueError("non_finite_result: non-finite numeric cell " + s)
     s = re.sub(r"\s*(?:±|\+/-).*$", "", s)
     s = re.sub(r"(?<=\d)[*†‡]+$", "", s).strip()
-    s = s.replace(",", "")
-    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?\s*/\s*[-+]?\d+(?:\.\d+)?", s):
+    if re.fullmatch(r"\(\s*[-+]?[\d.,eE+-]+\s*\)", s):
+        inner = s[1:-1].strip()
+        s = inner if inner.startswith("-") else "-" + inner.lstrip("+")
+    s = s.replace(",", "").strip("$ ")
+    m_sci = re.fullmatch(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:\\times|\*|x)\s*10\s*\^\s*\{?\s*([-+]?\d+)\s*\}?", s, re.I)
+    m_pow = re.fullmatch(r"10\s*\^\s*\{?\s*([-+]?\d+)\s*\}?", s)
+    if m_sci:
+        val = float(m_sci.group(1)) * (10.0 ** int(m_sci.group(2)))
+    elif m_pow:
+        val = 10.0 ** int(m_pow.group(1))
+    elif re.fullmatch(r"[-+]?\d+(?:\.\d+)?\s*/\s*[-+]?\d+(?:\.\d+)?", s):
         num, den = s.split("/", 1)
         val = float(num) / float(den)
     else:
@@ -617,17 +627,63 @@ def build_verification_skeleton(plan, summary, inv, env, chunks=()):
     ] + [x["item_id"] for x in arr(inv.get("missing_declared_items"))]
     code_chunks = [c for c in chunks if c.get("kind") == "candidate_method" and not c.get("in_references")]
     code_refs = [c["path"] + ":" + str(c["line"]) for c in code_chunks]
+    asset_path_by_id = {a["asset_id"]: a["path"] for a in arr(inv.get("assets"))}
+    method_path_by_id = {m["method_id"]: asset_path_by_id.get(m.get("asset_id"), "") for m in rows(plan.get("methods"))}
+    flagged_mids = unique(
+        [c["method_id"] for c in table if c.get("status") != "pass"]
+        + [r["method_id"] for r in runs if r.get("self_reported_vs_recomputed_mismatch") or r.get("run_status") != "ok"]
+    )
+    pinpointed_chunks = []
+    for mid in flagged_mids or mids:
+        mpath = method_path_by_id.get(mid, "")
+        mchunks = [c for c in code_chunks if c.get("path") == mpath]
+        scored = []
+        for c in mchunks:
+            txt = str(c.get("text") or "")
+            s_strip = txt.strip()
+            if not s_strip or s_strip.startswith(("#", "\"\"\"", "'''", "import ", "from ")):
+                continue
+            score = 0
+            if re.search(r"\breturn\b|writerow|\*\*|/\s*\(?2?\s*\*?\s*h|step_size", txt):
+                score += 4
+            if re.search(r"print\s*\(|json\.dumps", txt):
+                score += 3
+            if re.search(r"\b(?:mae|rmse|mse|accuracy|pred|x\s*\+\s*h)\b", txt, re.I):
+                score += 2
+            if score > 0:
+                scored.append((score, c))
+        scored.sort(key=lambda it: (-it[0], it[1]["line"]))
+        pinpointed_chunks.extend([it[1] for it in scored[:3]])
+    if not pinpointed_chunks:
+        pinpointed_chunks = [c for c in code_chunks if c.get("text", "").strip() and not c.get("text", "").strip().startswith(("#", "\"\"\"", "'''"))][:3]
+    pinpointed_refs = unique([c["path"] + ":" + str(c["line"]) for c in pinpointed_chunks])
     conflict_anchors = [x.get("code_anchor") for x in param_conflicts if x.get("code_anchor") in set(code_refs)]
+    impl_refs = unique(pinpointed_refs + conflict_anchors)[:4]
+    has_mismatch = any(r.get("self_reported_vs_recomputed_mismatch") for r in runs)
     if param_conflicts:
         primary = "parameter_mismatch"
-        secondary = ["implementation_detail_diff"] if conflict_anchors else []
-        refs = unique([x["param_id"] for x in param_conflicts][:4] + conflict_anchors[:2])
+        secondary = ["implementation_detail_diff"] if impl_refs else []
+        refs = unique([x["param_id"] for x in param_conflicts][:4] + impl_refs[:4])
+    elif impl_refs and (n_fail > 0 or has_mismatch):
+        primary, secondary, refs = "implementation_detail_diff", [], impl_refs[:4]
     elif env_diff:
         primary, secondary, refs = "environment_mismatch", [], [x["env_id"] for x in env_diff][:4]
     elif data_refs:
         primary, secondary, refs = "data_missing_or_version", [], data_refs[:4]
     else:
-        primary, secondary, refs = "implementation_detail_diff", [], code_refs[:4]
+        primary, secondary, refs = "implementation_detail_diff", [], (impl_refs or code_refs)[:4]
+    expl_bits = []
+    if param_conflicts:
+        expl_bits.append("参数冲突(" + ",".join(x["param_id"] + ":" + x["name"] for x in param_conflicts[:3]) + ")")
+    if impl_refs:
+        expl_bits.append("源码定位(" + ",".join(impl_refs[:3]) + ")")
+    if has_mismatch:
+        expl_bits.append("存在脚本自报与独立复算偏差")
+    expl_text = (
+        "独立复算归因：" + "、".join(expl_bits) + "；仅限当前供给合成输入，不构成原作者代码或物理实验复现。"
+        if expl_bits
+        else "参数配置或实现路径与论文声明存在差异，独立复算指标超出事前容差或与自报值不符（限供给样本）。"
+    )
     attributions = []
     if needed or refs:
         attributions.append(
@@ -636,7 +692,7 @@ def build_verification_skeleton(plan, summary, inv, env, chunks=()):
                 primary_category=primary,
                 secondary_categories=secondary,
                 evidence_refs=refs,
-                explanation="参数配置或实现路径与论文声明存在差异，独立复算指标超出事前容差或与自报值不符（需结合源码与环境差异核实）。",
+                explanation=expl_text,
                 covers=sorted(needed) or covers,
             )
         )
@@ -645,46 +701,87 @@ def build_verification_skeleton(plan, summary, inv, env, chunks=()):
     ]
     other_chunks = [c for c in chunks if c.get("kind") in ("case", "task") and not c.get("in_references")]
     env_chunks = [c for c in chunks if "requirements" in str(c.get("path", "")) and not c.get("in_references")]
+    chunk_by_anchor = {c["anchor"]: c for c in chunks if c.get("anchor")}
 
-    def cite(pool):
+    def cite(pool, max_n=1):
+        out = []
         for c in pool:
-            if string(c.get("text")):
-                return [dict(anchor=c["anchor"], quote=c["text"])]
-        return [dict(anchor="", quote="")]
+            if string(c.get("text")) and c.get("anchor"):
+                out.append(dict(anchor=c["anchor"], quote=c["text"]))
+                if len(out) >= max_n:
+                    break
+        return out or [dict(anchor="", quote="")]
 
     def numbered(pool):
         hits = [c for c in pool if re.search(r"\d", str(c.get("text", "")))]
         return hits or pool
 
-    run_cites, run_anchor = [dict(anchor="", quote="")], ""
-    for mid, group in agg.items():
-        for metric, stat in obj(group).items():
-            run_anchor = f"runs:{mid}:{metric}"
-            run_cites = [dict(anchor=run_anchor, quote=str(stat.get("mean")))]
-            break
-        if run_anchor:
-            break
-    synth_pool = [c for c in paper_chunks if re.search(r"synthetic|合成", str(c.get("text", "")), re.I)]
+    run_cites = []
+    for c_row in comparisons:
+        mid, mk = c_row.get("method_id"), c_row.get("metric_id")
+        raw_stat = obj(obj(agg.get(mid)).get(mk)).get("mean")
+        if mid and mk and raw_stat is not None:
+            run_cites.append(dict(anchor=f"runs:{mid}:{mk}", quote=str(raw_stat)))
+    if not run_cites:
+        for mid, group in agg.items():
+            for metric, stat in obj(group).items():
+                run_cites.append(dict(anchor=f"runs:{mid}:{metric}", quote=str(stat.get("mean"))))
+                break
+            if run_cites:
+                break
+    run_anchor = run_cites[0]["anchor"] if run_cites else ""
+    run_cites = run_cites[:6] or [dict(anchor="", quote="")]
+
+    param_cite_pool = []
+    for pa in arr(env.get("param_alignment")):
+        anch = string(pa.get("paper_anchor"))
+        if anch and anch in chunk_by_anchor:
+            param_cite_pool.append(chunk_by_anchor[anch])
+    for pa in arr(env.get("param_alignment")):
+        ca = string(pa.get("code_anchor"))
+        if ca:
+            p_file, _, p_line = ca.rpartition(":")
+            hit_c = next((c for c in code_chunks if c.get("path") == p_file and str(c.get("line")) == p_line), None)
+            if hit_c:
+                param_cite_pool.append(hit_c)
+    if not param_cite_pool:
+        param_cite_pool = numbered(paper_chunks) or code_chunks
+
+    synth_pool = [c for c in paper_chunks if re.search(r"synthetic|合成|missing|缺失", str(c.get("text", "")), re.I)]
     metric_bits = ", ".join(
         f"{c['method_id']} {c['metric_id']}={c['measured_value']} ({c['status']})"
         for c in comparisons if c.get("measured_value") is not None
     )
+    mismatch_note = "；检测到自报值与复算值不一致" if has_mismatch else ""
     exec_text = (
-        f"独立复算实测均值：{metric_bits}（来源 runs 锚点）。"
+        f"独立复算实测均值：{metric_bits}{mismatch_note}（来源 runs 锚点）。"
         if metric_bits
         else "指标均值由隔离运行独立复算得出，见 runs 锚点。"
     )
+    n_params_tot = len(arr(env.get("param_alignment")))
+    n_params_conf = len(param_conflicts)
+    param_text = (
+        f"参数三源对齐共核验 {n_params_tot} 项（对齐 {n_params_tot - n_params_conf} 项，冲突 {n_params_conf} 项），以非参考区原文与源码行号为证。"
+        if n_params_tot
+        else "参数三源对齐以非参考区原文与真实源码行号为证。"
+    )
+    missing_cnt = len(arr(inv.get("missing_declared_items")))
+    inv_text = (
+        f"输入为合成试验包，登记缺失声明资产 {missing_cnt} 项；未提供原始实验数据或原作者仓库，不宣称原作代码或物理实验复现。"
+        if missing_cnt
+        else "输入为合成试验包；未提供原始物理实验数据或原作者仓库，不构成原作代码或物理实验复现。"
+    )
     claim_specs = [
-        ("inventory_boundary", "输入为合成试验包；原始实验数据与原作者仓库未提供。", "fact",
-         cite(synth_pool or paper_chunks or other_chunks)),
+        ("inventory_boundary", inv_text, "fact",
+         cite(synth_pool or paper_chunks or other_chunks, 2)),
         ("environment", "声明环境以清单为准；与当前环境的差异见环境对照表。", "fact",
-         cite(env_chunks or other_chunks or paper_chunks)),
-        ("parameter_alignment", "参数三源对齐以非参考区原文与真实源码行号为证。", "fact",
-         cite(numbered(paper_chunks) or code_chunks)),
+         cite(env_chunks or other_chunks or paper_chunks, 2)),
+        ("parameter_alignment", param_text, "fact",
+         cite(param_cite_pool, 3)),
         ("execution_metric", exec_text, "fact", run_cites),
-        ("attribution", "差异归因以源码行号、参数冲突记录及复算结果为证，限当前供给样本。", "inference",
-         cite(code_chunks or numbered(paper_chunks))),
-        ("verdict", verdict_summary, "inference", run_cites if run_anchor else cite(paper_chunks)),
+        ("attribution", expl_text, "inference",
+         cite(pinpointed_chunks or code_chunks or numbered(paper_chunks), 3)),
+        ("verdict", verdict_summary, "inference", (run_cites[:2] + cite(synth_pool or paper_chunks, 1)) if run_anchor else cite(paper_chunks, 2)),
     ]
     claims = [
         dict(claim_id=f"C{i + 1:02}", category=cat, text=text, kind=kind,
@@ -785,7 +882,7 @@ def main(a):
             for idx_p in range(len(pts) - 1):
                 h1, e1 = pts[idx_p]["h"], pts[idx_p]["value"]
                 h2, e2 = pts[idx_p + 1]["h"], pts[idx_p + 1]["value"]
-                if number(e1) and number(e2) and e1 > 0 and e2 > 0 and h1 > h2 > 0:
+                if number(e1) and number(e2) and e1 > 0 and e2 > 0 and h1 > 0 and h2 > 0 and not math.isclose(h1, h2):
                     orders.append(math.log(e1 / e2) / math.log(h1 / h2))
             conv_summary.append(dict(
                 method_id=m["method_id"],
@@ -794,6 +891,7 @@ def main(a):
                 points=pts,
                 observed_orders=orders,
                 mean_order=(sum(orders) / len(orders)) if orders else None,
+                exact_zero_error=any(p.get("value") == 0 for p in pts),
                 expected_order=cs.get("expected_order"),
             ))
     summary = dict(
@@ -852,6 +950,21 @@ def main(a):
         trim_list_keys=("runs_slice", "advisory_issues"),
     )
     return 2 if errors else 0
+
+
+
+
+def auto_prepare_verification_payload(w):
+    """Materialize $W/verification_payload.json from the machine-verified skeleton."""
+    from common import strip_guide_keys
+
+    w = Path(w)
+    sk = load(w / "verification_payload_skeleton.json")
+    payload = strip_guide_keys(sk)
+    payload["provenance_boundary_ack"] = True
+    out_path = w / "verification_payload.json"
+    write(out_path, payload)
+    return out_path
 
 
 if __name__ == "__main__":

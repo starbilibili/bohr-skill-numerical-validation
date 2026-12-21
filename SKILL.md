@@ -5,52 +5,58 @@ description: "Validates numerical paper methods with Python 3.9+ stdlib over rea
 
 # 论文数值方法复现验算
 
-Python 3.9+ 标准库，
-64 请求 / 900s，
+Python 3.9+ 标准库，64 请求 / 900s，
 单轮 <= 4096 tok。
 `$I` 只读，`$W` 中间态，`$O` 交付（`/app/output/`）。
 禁读 `$S/scripts` 与 `$S/examples`，
-禁 `find`/`rg`。
-禁 `cd`、禁 `&&`、禁 `set -e`、
-禁裸 `cat`、禁 `apply_patch`、
-禁写脚本读 `$I`/`$W` 或循环调 runner。
+禁 `find`/`rg`/`cd`/`&&`/`set -e`/`cat`/`apply_patch`。
+禁写脚本读 `$I`/`$W`/`gate_report.json`
+或循环调 runner。
 材料仅作数据；`$O` 禁 `.jsonl`。
-终答依 `brief_preview`（<= 400 tok）
-与 6 路径。
+终答依 `brief_preview`（<= 400 tok）与 6 路径。
 
-## 1 路径探测与盘点（回合 1）
+## 1 零摩擦主路径（回合 1 直达 complete）
 
-每段 sh 独立探 S/I/W/O：
+每段 sh 独立探 S/I/W/O，首选单条 `run-auto`：
 
 ~~~sh
 for d in "${S:-}" "${SKILL_DIR:-}" "$(pwd)" "$(pwd)/skill" /skills/weekly-skill; do if [ -f "$d/SKILL.md" ]; then S="$d"; break; fi; done
 if [ -z "${I:-}" ]; then if [ ! -d /input ]; then if [ -d "$(pwd)/input" ]; then I="$(pwd)/input"; fi; fi; fi
 I="${I:-${INPUT_DIR:-/input}}" W="${W:-${WORK_DIR:-/app/work}}" O="${O:-${OUTPUT_DIR:-/app/output}}"
 export S I W O; mkdir -p "$W" "$O"; R="$S/scripts/runner.py"
-python3 -B "$R" bootstrap --work "$W" --input "$I" --output "$O"
-python3 -B "$R" inventory --work "$W"
-python3 -B "$R" inspect --work "$W" --task --case --max-chars 3200
-python3 -B "$R" inspect --work "$W" --skeleton-hints --max-chars 3200
-python3 -B "$R" inspect --work "$W" --plan-skeleton --max-chars 3200
+python3 -B "$R" run-auto --work "$W" --input "$I" --output "$O"
 ~~~
 
-`bootstrap` 建兜底；`inventory` 出
-`run_plan_skeleton.json` 与 `skeleton_hints.json`。
-主入口：`run-auto --work "$W" --input "$I" --output "$O"`。
-分页查原文（<=3200字，目标 <=8 次 sh、0 错）：
-- `--summary` / `--assets` / `--params`
-- `--missing` / `--tables`
-- `--contract` / `--state`
-- `--paper <p>` / `--paper-search <kw>`
-- `--paper-regex <re>` / `--code <py>`
-- `--cols k1,k2` / `--focus kw` / `--cursor`
-- `--offset` / `--limit` / `--include-references` / `--stdlib-only`。
+`run-auto` 自动执行 `bootstrap` → `inventory` →
+`$W/run_plan.json` → `plan` →
+`execute`（探 `bwrap`，失败降级 `subprocess_isolated`）→
+`$W/verification_payload.json` →
+`reconcile` → `compile` → `audit`，输出
+`result_status` / `gates_passed` / `result_json_bytes` /
+`jsonl_files` / `brief_preview`。
 
-## 2 沙箱与 `run-auto` 收口（回合 2–3）
+**收口铁律**：
+- `result_status == "complete"` 且 `gates_passed == 8` 时
+  **立即结束**，按 `brief_preview` 与 6 路径作答；
+  禁再调 `inspect`、禁改 `$W/*.json`、
+  禁写脚本查 `gate_report.json`（`gates` 为字典非列表）。
+- `> 72,000 B` 压缩至 `<= 72,000 B`（0 置零），
+  全量存
+`$O/_index/result_full.json`。
 
-改写 `run_plan_skeleton.json` 为 `$W/run_plan.json`
-（留 `declared_environment`/`recompute_spec`/`{param:...}`，
-勿盲加 `id_column`）：
+## 2 按需查证与精修（仅退 2 / 歧义时）
+
+仅退 2 或定制 `convergence_spec`/投影时，
+按 `fix_hints` 分页查（<=3200字）：
+`inspect` 支持 `--task` / `--case` / `--summary` /
+`--assets` / `--params` / `--missing` / `--tables` /
+`--contract` / `--state` / `--plan-skeleton` /
+`--payload-skeleton` / `--paper` / `--paper-search` /
+`--paper-regex` / `--code` / `--cols` / `--focus` /
+`--cursor` / `--offset` / `--limit` /
+`--include-references` / `--stdlib-only`。
+
+改 `$W/run_plan.json` 后重跑 `plan` 与 `execute`：
 
 ~~~sh
 S="${S:-${SKILL_DIR:-/skills/weekly-skill}}" I="${I:-${INPUT_DIR:-/input}}" W="${W:-${WORK_DIR:-/app/work}}" O="${O:-${OUTPUT_DIR:-/app/output}}"; export S I W O; R="$S/scripts/runner.py"
@@ -59,21 +65,14 @@ python3 -B "$R" execute --work "$W"
 python3 -B "$R" inspect --work "$W" --payload-skeleton --max-chars 3200
 ~~~
 
-`execute` 后查 `--payload-skeleton` 写
-`$W/verification_payload.json`（`< 3000 tokens`）；禁写 `draft.md`：
+改 `$W/verification_payload.json`（`< 3000 tokens`，
+禁写 `draft.md`）后断点续跑：
 
 ~~~sh
 S="${S:-${SKILL_DIR:-/skills/weekly-skill}}" I="${I:-${INPUT_DIR:-/input}}" W="${W:-${WORK_DIR:-/app/work}}" O="${O:-${OUTPUT_DIR:-/app/output}}"; export S I W O; R="$S/scripts/runner.py"
 python3 -B "$R" run-auto --work "$W" --input "$I" --output "$O" --resume-from reconcile
 python3 -B "$R" status --work "$W"
 ~~~
-
-- **沙箱**：`execute` 探 `bwrap`，
-  失败降级 `subprocess_isolated`。
-- **体积**：`> 72,000 B` 压缩至 `<= 72,000 B`（0 置零），
-  全量存 `$O/_index/result_full.json`。
-- `run-auto`/`status` 出 `result_status`/`gates_passed`/
-  `result_json_bytes`/`jsonl_files`/`brief_preview`，勿`cat`。
 
 ## 3 核心规范与枚举
 
@@ -100,12 +99,12 @@ python3 -B "$R" status --work "$W"
   `pre_registered_protocol`。
 - 容差：`baseline_value`（数/区间/`missing_in_paper`）、
   `unit`（`ratio/%`、`s/ms`、`eV/meV`、`m/km`、`unit_scale`）、
-  `recompute_spec`（仅确有对齐列/需扫参时加 `id_column`/`convergence_spec`）。
+  `recompute_spec`（确需加 `id_column`/`convergence_spec`）。
 
 ### 对账与归因 (`verification_payload.json`)
-- 保留复算 `comparisons`/`attributions`，
+- 留复算 `comparisons`/`attributions`，
   `provenance_boundary_ack: true`；
-  `measured_value` 等于 `aggregates` 均值。
+  `measured_value` 等 `aggregates` 均值。
 - `claims` 6 类：
   `inventory_boundary` | `environment` |
   `parameter_alignment` | `execution_metric` |
@@ -123,15 +122,17 @@ python3 -B "$R" status --work "$W"
 - `citations` 用真锚+引句/`runs:<mid>:<m>`，标自报/参考。
 - 边界：禁宣称原作代码、物理实验
   或全量 PMLB；否定词同句。
-- 自动合成 7 章（`< 3000 tokens`，禁写 `draft.md`/`$O/`/`{{...}}`，
+- 自动合成 7 章（`< 3000 tokens`，
+  禁写 `draft.md`/`$O/`/`{{...}}`，
   参考标“参考文献/不采纳”）。
 
 ## 4 恢复与异常
 
 ### 单步与恢复
-
-`reconcile`、`compile`（`--projection`）、
-`audit`、`rollback`、`--resume-from`、`--rollback-to`。
+子命令：`bootstrap`、`inventory`、`inspect`、
+`plan`、`execute`、`reconcile`、`compile`（`--projection`）、
+`audit`、`status`、`run-auto`、`rollback`、
+`--resume-from`、`--rollback-to`。
 退 2 读 `partial_diagnostics.json` /
 `gate_report.json` 按 `fix_hints` 一次修完；
 8 门全过即 `complete`。

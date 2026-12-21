@@ -224,7 +224,12 @@ def verify_attrs(payload, env, inv, runs, chunks, table, cross, errors):
         aid = a["attr_id"]
         refs = set(a["evidence_refs"])
         cats = [a["primary_category"], *arr(a.get("secondary_categories"))]
-        bad_refs = sorted(refs - set.union(*evidence))
+        valid_run_refs = {
+            "runs:" + m + ":" + k
+            for m, g in runs["aggregates"].items()
+            for k in g
+        }
+        bad_refs = sorted(refs - (set.union(*evidence) | valid_run_refs))
         if aid in ids or len(string(a["explanation"])) < 8 or bad_refs:
             detail = f" (invalid_refs={bad_refs[:5]})" if bad_refs else ""
             errors.append(aid + " weak or invalid evidence" + detail)

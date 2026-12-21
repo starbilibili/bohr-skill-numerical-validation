@@ -637,25 +637,9 @@ def dispatch(ctx, args):
             done = set(state.get("completed_steps") or [])
             start = next((s for s in STEPS if s not in done), "audit")
         start_idx = STEPS.index(start)
-        plan_path = args.plan or (w / "run_plan.json" if (w / "run_plan.json").is_file()
-                                  else w / "run_plan_skeleton.json")
-        payload_path = args.payload or (w / "verification_payload.json"
-                                        if (w / "verification_payload.json").is_file()
-                                        else w / "verification_payload_skeleton.json")
         stdlib_flag = ["--stdlib-only"] if stdlib else []
-        seq = [
-            ("bootstrap", ["bootstrap", "--work", w, "--input", ctx.input_dir, "--output", ctx.output_dir]),
-            ("inventory", ["inventory", "--work", w, *stdlib_flag]),
-            ("plan", ["plan", "--work", w, "--emit-skeleton"]),
-            ("plan", ["plan", "--work", w, "--plan", plan_path]),
-            ("execute", ["execute", "--work", w, "--timeout", args.timeout, *stdlib_flag]),
-            ("reconcile", ["reconcile", "--work", w, "--payload", payload_path]),
-            ("compile", ["compile", "--work", w]),
-            ("audit", ["audit", "--work", w]),
-        ]
-        for name, sub_argv in seq:
-            if STEPS.index(name) < start_idx:
-                continue
+
+        def _run_sub(sub_argv):
             proc = subprocess.run(
                 [sys.executable, "-B", str(SCRIPTS / "runner.py"), *map(str, sub_argv)],
                 capture_output=True, text=True,
@@ -663,6 +647,44 @@ def dispatch(ctx, args):
             if proc.returncode:
                 sys.stdout.write(truncate_text_bounded(proc.stdout or proc.stderr, CAP))
                 return proc.returncode
+            return 0
+
+        if start_idx <= STEPS.index("bootstrap"):
+            rc = _run_sub(["bootstrap", "--work", w, "--input", ctx.input_dir, "--output", ctx.output_dir])
+            if rc:
+                return rc
+        if start_idx <= STEPS.index("inventory"):
+            rc = _run_sub(["inventory", "--work", w, *stdlib_flag])
+            if rc:
+                return rc
+        if start_idx <= STEPS.index("plan"):
+            plan_path = Path(args.plan) if args.plan else (w / "run_plan.json")
+            if not plan_path.is_file():
+                from repro_inventory import auto_prepare_run_plan
+                plan_path = auto_prepare_run_plan(w, input_dir=ctx.input_dir, case_path=ctx.case_path, task_path=ctx.task_path)
+            rc = _run_sub(["plan", "--work", w, "--plan", plan_path])
+            if rc:
+                return rc
+        if start_idx <= STEPS.index("execute"):
+            rc = _run_sub(["execute", "--work", w, "--timeout", args.timeout, *stdlib_flag])
+            if rc:
+                return rc
+        if start_idx <= STEPS.index("reconcile"):
+            payload_path = Path(args.payload) if args.payload else (w / "verification_payload.json")
+            if not payload_path.is_file():
+                from method_runner import auto_prepare_verification_payload
+                payload_path = auto_prepare_verification_payload(w)
+            rc = _run_sub(["reconcile", "--work", w, "--payload", payload_path])
+            if rc:
+                return rc
+        if start_idx <= STEPS.index("compile"):
+            rc = _run_sub(["compile", "--work", w])
+            if rc:
+                return rc
+        if start_idx <= STEPS.index("audit"):
+            rc = _run_sub(["audit", "--work", w])
+            if rc:
+                return rc
         summary_out = _runtime_summary(ctx)
         bounded_print({"step": "run-auto", **summary_out})
         return 0

@@ -175,7 +175,7 @@ def format_report(base, draft, append):
         ),
         "## 7. 结论与不确定性",
         v["overall_verdict"],
-        *map(str, b["uncertainty"]),
+        *[str(u) for u in list(b["uncertainty"] or [])[:8]],
     ]
     claim_parts = []
     if append:

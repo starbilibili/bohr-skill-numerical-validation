@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import copy
 import json
 import math
 import operator
@@ -162,7 +163,7 @@ def defaults(text):
                     if kw.arg == "default":
                         add(str(flag).lstrip("-").replace("-", "_"), kw.value, "cli", cli_flag=str(flag))
     csv_hits = re.findall(
-        r"""open\(\s*['\"]([^'\"]+\.csv)['\"]\s*,\s*['\"]w|\.to_csv\(\s*['\"]([^'\"]+\.csv)['\"]""",
+        r"""open\(\s*['\"]([^'\"]+\.(?:csv|tsv|json))['\"]\s*,\s*['\"]w|\.to_(?:csv|json)\(\s*['\"]([^'\"]+\.(?:csv|tsv|json))['\"]""",
         text,
     )
     out_csvs = [a or b for a, b in csv_hits if (a or b) and ".." not in (a or b) and not (a or b).startswith("/")]
@@ -990,6 +991,275 @@ def inventory_scan(a):
     TraceLogger(w).log("repro_inventory", input_sha256=inv["case_sha256"], sha256=hashfile(w / INV))
     bounded_print(summary_payload(inv, a, skeleton_path), getattr(a, "max_chars", 3500))
     return 0
+
+
+
+
+def _same_plan_val(a, b):
+    if isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float)) and not isinstance(b, bool):
+        return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-12)
+    return a == b
+
+
+def _parse_rhs_value(rhs, extract_fn, default_val):
+    nums = [x for x in extract_fn(rhs) if math.isfinite(x)]
+    if isinstance(default_val, (int, float)) and not isinstance(default_val, bool):
+        if nums:
+            v = nums[0]
+            if isinstance(default_val, int) and float(v).is_integer():
+                return int(v)
+            return float(v)
+        return None
+    if nums:
+        return nums[0]
+    m = re.match(r"^['\"]?([A-Za-z0-9_.-]+)['\"]?", rhs.strip())
+    return m.group(1) if m else None
+
+
+def _detect_unit_in_text(text):
+    t = str(text or "")
+    for pat, unit in [
+        (r"\bmeV\b", "meV"),
+        (r"\bkeV\b", "keV"),
+        (r"\beV\b", "eV"),
+        (r"\bkcal/mol\b", "kcal/mol"),
+        (r"\bHa\b", "Ha"),
+        (r"\bms\b", "ms"),
+        (r"\bus\b", "us"),
+        (r"\bns\b", "ns"),
+        (r"\bpercent\b|%", "percent"),
+        (r"\bpermille\b", "permille"),
+        (r"\bbps\b", "bps"),
+        (r"\bkm\b", "km"),
+        (r"\bcm\b", "cm"),
+        (r"\bmm\b", "mm"),
+        (r"\bnm\b", "nm"),
+    ]:
+        flags = re.I if unit not in ("meV", "keV", "eV", "Ha", "ms", "us", "ns", "km", "cm", "mm", "nm") else 0
+        if re.search(pat, t, flags):
+            return unit
+    return ""
+
+
+def auto_prepare_run_plan(w, input_dir=None, case_path=None, task_path=None):
+    """Deterministically infer a gate-compliant $W/run_plan.json from non-reference chunks, AST defaults, and case.json."""
+    from common import readlines, strip_guide_keys, locate
+    from param_and_env_auditor import _extract_numeric_tokens, contains_value
+
+    w = Path(w)
+    inv = load(w / INV)
+    skeleton = load(w / "run_plan_skeleton.json")
+    hints = load(w / "skeleton_hints.json") if (w / "skeleton_hints.json").is_file() else {}
+    chunks = readlines(w / "chunks.jsonl")
+    case = obj(load(inv["case_path"]))
+    task_file = Path(task_path or inv.get("task_path") or "")
+    task_text = decode_text(task_file.read_bytes())[0] if task_file.is_file() else ""
+
+    plan = strip_guide_keys(skeleton)
+    paper_chunks = [c for c in chunks if c.get("kind") == PAPER and not c.get("in_references")]
+    data_chunks = [c for c in chunks if c.get("kind") == DATA]
+    all_nonref = [c for c in chunks if not c.get("in_references") and c.get("kind") in (PAPER, "task", "case")]
+
+    pkgs = dict(obj(hints.get("declared_env_candidates")))
+    py_ver = None
+    seed_val = None
+    for c in all_nonref:
+        txt = str(c.get("text") or "")
+        if py_ver is None:
+            m = re.search(r"\bpython\s*(?:==|>=|:|is)?\s*(3\.\d+(?:\.\d+)?\+?)", txt, re.I)
+            if m:
+                py_ver = m.group(1)
+        if seed_val is None:
+            m = re.search(r"\bseed\s*(?:=|:|is)\s*(\d+)\b", txt, re.I)
+            if m:
+                seed_val = int(m.group(1))
+    env_dict = {}
+    if py_ver is not None:
+        env_dict["python"] = py_ver
+    if seed_val is not None:
+        env_dict["seed"] = seed_val
+    if pkgs:
+        env_dict["packages"] = pkgs
+    if not env_dict:
+        env_dict = {"python": "3.9+"}
+    plan["declared_environment"] = env_dict
+
+    case_seeds = [int(x) for x in arr(case.get("seeds")) if isinstance(x, int) and x >= 0]
+    for m in rows(plan.get("methods")):
+        if case_seeds:
+            m["seeds"] = list(case_seeds)
+        elif seed_val is not None and m.get("seeds") == [42]:
+            m["seeds"] = [seed_val]
+        if isinstance(case.get("convergence_spec"), dict) and not m.get("convergence_spec"):
+            m["convergence_spec"] = copy.deepcopy(case["convergence_spec"])
+
+    referenced = set()
+    for m in rows(plan.get("methods")):
+        for tok in list(arr(m.get("args"))) + list(obj(m.get("kwargs")).values()):
+            for hit in re.findall(r"\{param:([\w.-]+)\}", str(tok)):
+                referenced.add(hit)
+
+    prefer_paper = bool(
+        re.search(r"\b(?:use|align\s+to|follow)\s+(?:the\s+)?paper\s+(?:value|param|setting)|按论文(?:声明|参数)", task_text, re.I)
+        and not re.search(r"shipped\s+default|each\s+.*default|各自默认", task_text, re.I)
+    )
+
+    resolved_params = []
+    for p in rows(plan.get("parameters")):
+        pname = str(p.get("name") or "")
+        default_val = p.get("code_default_value")
+        is_opt = p.pop("_optional", False) or pname not in referenced
+        if is_opt and pname not in referenced and default_val is None:
+            continue
+
+        aliases = [pname]
+        if pname.replace("_", " ") != pname:
+            aliases.append(pname.replace("_", " "))
+        if pname.lower() in ("h", "step_size", "step", "dt"):
+            aliases += ["step_size", "step size", "step", "h", "dt", "步长"]
+        elif pname.lower() in ("tol", "tolerance", "eps"):
+            aliases += ["tolerance", "tol", "eps", "容差"]
+        aliases = unique(aliases)
+
+        best = None
+        for rank, alias in enumerate(aliases):
+            pat = re.compile(
+                r"(?<![A-Za-z0-9_])" + re.escape(alias) + r"(?![A-Za-z0-9_])\s*(?:=|:|is|are|设为|为|等于)\s*([^\n,;；。)]+)",
+                re.I,
+            )
+            for c in paper_chunks:
+                txt = str(c.get("text") or "")
+                for hit in pat.finditer(txt):
+                    val = _parse_rhs_value(hit.group(1), _extract_numeric_tokens, default_val)
+                    if val is None:
+                        continue
+                    if locate(chunks, c["anchor"], txt, [PAPER]) and contains_value(val, txt):
+                        best = (rank, val, c["anchor"], txt)
+                        break
+                if best is not None:
+                    break
+            if best is not None:
+                break
+
+        if best is not None:
+            _, pval, panchor, pquote = best
+            p["paper_value"] = pval
+            p["paper_anchor"] = panchor
+            p["paper_quote"] = pquote
+            p["source_classification"] = "explicit_in_paper"
+        else:
+            p["paper_value"] = None
+            p["paper_anchor"] = ""
+            p["paper_quote"] = ""
+            p["source_classification"] = "inferred_from_code"
+
+        if p["paper_value"] is None:
+            if default_val is None:
+                continue
+            p["actual_run_value"] = default_val
+            p["conflict_status"] = "unspecified"
+            p["override_rationale"] = ""
+        elif default_val is not None and _same_plan_val(default_val, p["paper_value"]):
+            p["actual_run_value"] = default_val
+            p["conflict_status"] = "aligned"
+            p["override_rationale"] = ""
+        elif default_val is not None:
+            if prefer_paper:
+                p["actual_run_value"] = p["paper_value"]
+                p["conflict_status"] = "paper_vs_code_default_mismatch"
+                p["override_rationale"] = f"Aligned actual_run_value={p['paper_value']} to paper declaration despite code default={default_val}."
+            else:
+                p["actual_run_value"] = default_val
+                p["conflict_status"] = "paper_vs_code_conflict_tested"
+                p["override_rationale"] = f"Retained shipped default ({default_val}) rather than paper value ({p['paper_value']}) to test discrepancy."
+        else:
+            p["actual_run_value"] = p["paper_value"]
+            p["conflict_status"] = "aligned"
+            p["override_rationale"] = ""
+
+        resolved_params.append(p)
+
+    plan["parameters"] = resolved_params
+
+    if not rows(plan.get("tolerance_contract")):
+        plan["tolerance_contract"] = [dict(metric_id="mae", abs_tol=0.01, tol_source="pre_registered_protocol")]
+
+    for idx_t, t in enumerate(rows(plan.get("tolerance_contract"))):
+        if not t.get("tolerance_id"):
+            t["tolerance_id"] = f"T{idx_t + 1:02}"
+        metric = str(t.get("metric_id") or "")
+        metric_pat = re.compile(
+            r"(?<![A-Za-z0-9_])" + re.escape(metric) + r"(?![A-Za-z0-9_])\s*(?:=|:|is|was|of|约为|为|达到)?\s*"
+            r"(\[\s*[-+\d.eE]+\s*,\s*[-+\d.eE]+\s*\]|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?(?:\s*(?:\\times|\*|x)\s*10\s*\^\s*\{?[-+]?\d+\}?)?|[-+]?\d+\s*/\s*[-+]?\d+)",
+            re.I,
+        )
+        found_base = None
+        for c in paper_chunks:
+            txt = str(c.get("text") or "")
+            if not re.search(re.escape(metric), txt, re.I):
+                continue
+            m_hit = metric_pat.search(txt)
+            if not m_hit:
+                continue
+            rhs = m_hit.group(1)
+            if rhs.startswith("["):
+                parts = _extract_numeric_tokens(rhs)
+                if len(parts) >= 2:
+                    bval = [parts[0], parts[1]]
+                else:
+                    continue
+            else:
+                nums = [x for x in _extract_numeric_tokens(rhs) if math.isfinite(x)]
+                if not nums:
+                    continue
+                bval = nums[0]
+            if locate(chunks, c["anchor"], txt, [PAPER]) and (
+                all(contains_value(x, txt) for x in bval) if isinstance(bval, list) else contains_value(bval, txt)
+            ):
+                found_base = (bval, c["anchor"], txt, _detect_unit_in_text(txt))
+                break
+
+        if found_base is None:
+            for c in data_chunks:
+                txt = str(c.get("text") or "")
+                if re.search(r"baseline|table", str(c.get("path") or ""), re.I) and re.search(re.escape(metric), txt, re.I):
+                    nums = [x for x in _extract_numeric_tokens(txt) if math.isfinite(x)]
+                    if nums and locate(chunks, c["anchor"], txt, [DATA]) and contains_value(nums[0], txt):
+                        found_base = (nums[0], c["anchor"], txt, _detect_unit_in_text(txt))
+                        break
+
+        if found_base is not None:
+            bval, banchor, bquote, bunit = found_base
+            t["baseline_value"] = bval
+            t["baseline_anchor"] = banchor
+            t["baseline_quote"] = bquote
+            if not t.get("unit"):
+                t["unit"] = bunit or "absolute"
+            if not t.get("comparison_rule"):
+                if isinstance(bval, list):
+                    t["comparison_rule"] = "ci_overlap"
+                elif t.get("abs_tol") and t.get("rel_tol"):
+                    t["comparison_rule"] = "abs_and_rel_tol"
+                elif t.get("abs_tol"):
+                    t["comparison_rule"] = "abs_tol"
+                elif t.get("rel_tol"):
+                    t["comparison_rule"] = "rel_tol"
+                else:
+                    t["comparison_rule"] = "direction_only"
+                    t.setdefault("direction", "lower")
+        else:
+            t["baseline_value"] = "missing_in_paper"
+            t["baseline_anchor"] = ""
+            t["baseline_quote"] = ""
+            if not t.get("unit"):
+                t["unit"] = "absolute"
+            t["comparison_rule"] = "uncomparable_missing_baseline"
+        if not t.get("tol_source"):
+            t["tol_source"] = "case_specification" if ("abs_tol" in t or "rel_tol" in t) else "explicit_in_paper"
+
+    out_path = w / "run_plan.json"
+    write(out_path, plan)
+    return out_path
 
 
 if __name__ == "__main__":
