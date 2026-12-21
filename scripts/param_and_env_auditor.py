@@ -95,7 +95,7 @@ def per(v, mid):
 def _extract_numeric_tokens(text):
     norm = normalize(text).replace(",", "")
     vals = []
-    for m in re.finditer(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:\\times|\*|x)?\s*10\s*\^\s*\{?\s*([-+]?\d+)\s*\}?", norm, re.I):
+    for m in re.finditer(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:\\times|\*|x|\u00d7)?\s*10\s*\^\s*\{?\s*([-+]?\d+)\s*\}?", norm, re.I):
         try:
             vals.append(float(m.group(1)) * (10.0 ** int(m.group(2))))
         except (ValueError, OverflowError):
@@ -112,7 +112,7 @@ def _extract_numeric_tokens(text):
                 vals.append(float(m.group(1)) / den)
         except (ValueError, ZeroDivisionError):
             pass
-    for m in re.finditer(r"(?<![\w.])([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)\s*(%)?", norm):
+    for m in re.finditer(r"(?<![\w.])([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)\s*(%|\bpercent\b)?", norm, re.I):
         try:
             v = float(m.group(1))
             vals.append(v)

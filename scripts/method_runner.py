@@ -254,7 +254,7 @@ def parse_numeric_cell(raw):
         inner = s[1:-1].strip()
         s = inner if inner.startswith("-") else "-" + inner.lstrip("+")
     s = s.replace(",", "").strip("$ ")
-    m_sci = re.fullmatch(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:\\times|\*|x)\s*10\s*\^\s*\{?\s*([-+]?\d+)\s*\}?", s, re.I)
+    m_sci = re.fullmatch(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:\\times|\*|x|\u00d7)\s*10\s*\^\s*\{?\s*([-+]?\d+)\s*\}?", s, re.I)
     m_pow = re.fullmatch(r"10\s*\^\s*\{?\s*([-+]?\d+)\s*\}?", s)
     if m_sci:
         val = float(m_sci.group(1)) * (10.0 ** int(m_sci.group(2)))

@@ -1190,7 +1190,7 @@ def auto_prepare_run_plan(w, input_dir=None, case_path=None, task_path=None):
         metric = str(t.get("metric_id") or "")
         metric_pat = re.compile(
             r"(?<![A-Za-z0-9_])" + re.escape(metric) + r"(?![A-Za-z0-9_])\s*(?:=|:|is|was|of|约为|为|达到)?\s*"
-            r"(\[\s*[-+\d.eE]+\s*,\s*[-+\d.eE]+\s*\]|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?(?:\s*(?:\\times|\*|x)\s*10\s*\^\s*\{?[-+]?\d+\}?)?|[-+]?\d+\s*/\s*[-+]?\d+)",
+            r"(\[\s*[-+\d.eE]+\s*,\s*[-+\d.eE]+\s*\]|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?(?:\s*(?:\\times|\*|x|\u00d7)\s*10\s*\^\s*\{?[-+]?\d+\}?)?|[-+]?\d+\s*/\s*[-+]?\d+)",
             re.I,
         )
         found_base = None
